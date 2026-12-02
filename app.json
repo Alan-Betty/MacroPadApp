@@ -1,0 +1,22 @@
+{
+  "expo": {
+    "name": "MacroPad",
+    "slug": "macropad",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "plugins": [
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ]
+    ],
+    "android": {
+      "package": "com.macropad.app"
+    }
+  }
+}
