@@ -25,6 +25,7 @@ import { colors as COLORS } from "./lib/theme";
 
 const STORAGE_KEY = "macropad.deck.v1";
 const HOST_STORAGE_KEY = "macropad.host.v1";
+const MACRO_VERSION = 2;
 const PAD_ICONS = {
   save: "save-outline",
   undo: "arrow-undo-outline",
@@ -48,8 +49,28 @@ const PAD_ICONS = {
   mute: "volume-mute-outline",
   "volume-up": "volume-high-outline",
   "volume-down": "volume-low-outline",
+  select: "checkbox-outline",
+  cut: "cut-outline",
+  "save-as": "save-outline",
+  "next-tab": "play-forward-outline",
+  bookmark: "bookmark-outline",
+  history: "time-outline",
+  downloads: "download-outline",
+  private: "eye-off-outline",
+  duplicate: "copy-outline",
+  comment: "chatbox-outline",
+  format: "code-slash-outline",
+  "go-line": "return-down-forward-outline",
 };
 const ALLOWED_MODIFIERS = new Set(["ctrl", "alt", "shift", "super"]);
+const MEDIA_ACTIONS = [
+  { id: "previous", label: "Previous", icon: "play-skip-back" },
+  { id: "play_pause", label: "Play / pause", icon: "play" },
+  { id: "next", label: "Next", icon: "play-skip-forward" },
+  { id: "mute", label: "Mute", icon: "volume-mute" },
+  { id: "volume_down", label: "Volume down", icon: "volume-low" },
+  { id: "volume_up", label: "Volume up", icon: "volume-high" },
+];
 const ALLOWED_KEYS = new Set([
   ...Array.from({ length: 26 }, (_, index) => String.fromCharCode(97 + index)),
   ...Array.from({ length: 10 }, (_, index) => String(index)),
@@ -91,6 +112,10 @@ const DEFAULT_PROFILES = [
       { id: "copy", label: "Copy", shortcut: "Ctrl+C" },
       { id: "paste", label: "Paste", shortcut: "Ctrl+V" },
       { id: "find", label: "Find", shortcut: "Ctrl+F" },
+      { id: "select", label: "Select all", shortcut: "Ctrl+A" },
+      { id: "cut", label: "Cut", shortcut: "Ctrl+X" },
+      { id: "save-as", label: "Save as", shortcut: "Ctrl+Shift+S" },
+      { id: "next-tab", label: "Next tab", shortcut: "Ctrl+Tab" },
     ],
   },
   {
@@ -105,6 +130,10 @@ const DEFAULT_PROFILES = [
       { id: "address", label: "Address bar", shortcut: "Ctrl+L" },
       { id: "find-page", label: "Find on page", shortcut: "Ctrl+F" },
       { id: "refresh", label: "Reload page", shortcut: "Ctrl+R" },
+      { id: "bookmark", label: "Bookmark", shortcut: "Ctrl+D" },
+      { id: "history", label: "History", shortcut: "Ctrl+H" },
+      { id: "downloads", label: "Downloads", shortcut: "Ctrl+J" },
+      { id: "private", label: "Private window", shortcut: "Ctrl+Shift+N" },
     ],
   },
   {
@@ -119,6 +148,10 @@ const DEFAULT_PROFILES = [
       { id: "editor-find", label: "Find", shortcut: "Ctrl+F" },
       { id: "sidebar", label: "Toggle sidebar", shortcut: "Ctrl+B" },
       { id: "quick-open", label: "Quick open", shortcut: "Ctrl+P" },
+      { id: "duplicate", label: "Duplicate line", shortcut: "Alt+Shift+Down" },
+      { id: "comment", label: "Toggle comment", shortcut: "Ctrl+slash" },
+      { id: "format", label: "Format document", shortcut: "Alt+Shift+F" },
+      { id: "go-line", label: "Go to line", shortcut: "Ctrl+G" },
     ],
   },
   {
@@ -201,7 +234,11 @@ function App() {
   const usbAttemptRef = useRef(false);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const [view, setView] = useState("deck");
-  const [config, setConfig] = useState({ profiles: DEFAULT_PROFILES, activeProfile: "auto" });
+  const [config, setConfig] = useState({
+    profiles: DEFAULT_PROFILES,
+    activeProfile: "auto",
+    macroVersion: MACRO_VERSION,
+  });
   const [configReady, setConfigReady] = useState(false);
   const [editorProfile, setEditorProfile] = useState("general");
   const [foregroundTitle, setForegroundTitle] = useState("");
@@ -218,9 +255,17 @@ function App() {
   const [editingPadId, setEditingPadId] = useState(null);
   const [padLabel, setPadLabel] = useState("");
   const [padShortcut, setPadShortcut] = useState("");
+  const [padKind, setPadKind] = useState("hotkey");
+  const [padTarget, setPadTarget] = useState("");
+  const [padArguments, setPadArguments] = useState("");
+  const [padMediaAction, setPadMediaAction] = useState("play_pause");
   const [profileName, setProfileName] = useState("");
   const [profileMatch, setProfileMatch] = useState("");
   const [formError, setFormError] = useState("");
+  const [mediaState, setMediaState] = useState({
+    status: "unavailable",
+    detail: "Connect to see playback status.",
+  });
 
   const automaticProfile = useMemo(
     () => getMatchingProfile(config.profiles, foregroundTitle),
@@ -232,8 +277,8 @@ function App() {
   const selectedEditor = config.profiles.find((profile) => profile.id === editorProfile)
     || config.profiles[0];
   const landscapeLayout = width > 720;
-  const padColumns = landscapeLayout ? (width > 1100 ? 4 : 3) : (width > 500 ? 4 : 3);
-  const padAreaWidth = landscapeLayout ? width * 0.64 - 60 : width - 40;
+  const padColumns = width > 1400 ? 6 : landscapeLayout ? 5 : width > 500 ? 4 : 3;
+  const padAreaWidth = width - 32;
   const padWidth = Math.floor((padAreaWidth - (padColumns - 1) * 10) / padColumns);
 
   useEffect(() => {
@@ -257,14 +302,40 @@ function App() {
               && profile.pads.every((pad) => (
                 typeof pad.id === "string"
                 && typeof pad.label === "string"
-                && typeof pad.shortcut === "string"
+                && (
+                  (pad.kind === undefined || pad.kind === "hotkey")
+                    ? typeof pad.shortcut === "string"
+                    : pad.kind === "open"
+                      ? typeof pad.target === "string"
+                      : pad.kind === "command"
+                        ? typeof pad.command === "string"
+                        : pad.kind === "media"
+                          ? MEDIA_ACTIONS.some((action) => action.id === pad.action)
+                          : false
+                )
               ))
             ));
           if (!validProfiles) throw new Error("Saved deck data has an invalid shape.");
-          setConfig({
-            profiles: parsed.profiles,
-            activeProfile: typeof parsed.activeProfile === "string" ? parsed.activeProfile : "auto",
-          });
+            const macroVersion = Number.isInteger(parsed.macroVersion) ? parsed.macroVersion : 1;
+            const profiles = macroVersion < MACRO_VERSION
+              ? parsed.profiles.map((profile) => {
+                const defaults = DEFAULT_PROFILES.find((item) => item.id === profile.id);
+                if (!defaults || profile.builtIn === false) return profile;
+                const existingIds = new Set(profile.pads.map((pad) => pad.id));
+                return {
+                  ...profile,
+                  pads: [
+                    ...profile.pads,
+                    ...defaults.pads.filter((pad) => !existingIds.has(pad.id)),
+                  ],
+                };
+              })
+              : parsed.profiles;
+            setConfig({
+              profiles,
+              activeProfile: typeof parsed.activeProfile === "string" ? parsed.activeProfile : "auto",
+              macroVersion: MACRO_VERSION,
+            });
         }
         if (savedHost) setHostAddress(savedHost);
       } catch (error) {
@@ -318,6 +389,20 @@ function App() {
       showMessage("Computer connected.");
     } else if (message.type === "foreground") {
       setForegroundTitle(typeof message.title === "string" ? message.title : "");
+    } else if (message.type === "media_state") {
+      const statuses = new Set(["playing", "paused", "stopped", "no_media", "unavailable"]);
+      if (!statuses.has(message.status)) {
+        console.error("The companion sent an unsupported media status.", message.status);
+        return;
+      }
+      setMediaState({
+        status: message.status,
+        title: typeof message.title === "string" ? message.title : "",
+        artist: typeof message.artist === "string" ? message.artist : "",
+        album: typeof message.album === "string" ? message.album : "",
+        player: typeof message.player === "string" ? message.player : "",
+        detail: typeof message.detail === "string" ? message.detail : "",
+      });
     } else if (message.type === "error") {
       showMessage(message.message || "The companion reported an error.", "error");
       if ((message.message || "").toLocaleLowerCase().includes("pairing pin")) {
@@ -354,6 +439,10 @@ function App() {
     setConnectionState("connecting");
     setConnectionLabel("Connecting");
     setConnectionDetail(`Pairing over ${transport}.`);
+    setMediaState({
+      status: "unavailable",
+      detail: "Waiting for computer.",
+    });
     showMessage(`Connecting over ${transport}.`);
     const socket = new WebSocket(endpoint);
     let connectionFailed = false;
@@ -387,6 +476,10 @@ function App() {
       setConnectionState("offline");
       setConnectionLabel("Not connected");
       setConnectionDetail("Connection closed. Reconnect from this screen.");
+      setMediaState({
+        status: "unavailable",
+        detail: "Connect to see playback status.",
+      });
     };
     if (transport === "Wi-Fi") AsyncStorage.setItem(HOST_STORAGE_KEY, address).catch((error) => {
       console.error("Could not save the companion address.", error);
@@ -480,7 +573,11 @@ function App() {
     const actionId = `${Date.now()}-${++actionIdRef.current}`;
     const actionLabel = action.kind === "media"
       ? action.action.replaceAll("_", " ")
-      : action.shortcut;
+      : action.kind === "open"
+        ? action.target
+        : action.kind === "command"
+          ? action.command.split(/\s+/)[0]
+          : action.shortcut;
     pendingActionsRef.current.set(actionId, actionLabel);
     try {
       socketRef.current.send(JSON.stringify({ type: "action", action_id: actionId, action }));
@@ -496,6 +593,11 @@ function App() {
     setEditingPadId(pad?.id || null);
     setPadLabel(pad?.label || "");
     setPadShortcut(pad?.shortcut || "");
+    setPadKind(pad?.kind || "hotkey");
+    setPadTarget(pad?.target || "");
+    setPadArguments(pad?.arguments || "");
+    setPadMediaAction(pad?.kind === "media" ? pad.action : "play_pause");
+    if (pad?.kind === "command") setPadTarget(pad.command || "");
     setFormError("");
     setModalMode("pad");
   }
@@ -503,26 +605,59 @@ function App() {
   function savePad() {
     const label = padLabel.trim();
     const shortcut = padShortcut.trim();
-    if (!label || !shortcut) {
-      setFormError("Add a button label and keyboard shortcut.");
+    const target = padTarget.trim();
+    if (!label) {
+      setFormError("Add a button label.");
       return;
     }
-    const shortcutError = validateShortcut(shortcut);
-    if (shortcutError) {
-      setFormError(shortcutError);
-      return;
+    let padAction;
+    if (padKind === "hotkey") {
+      if (!shortcut) {
+        setFormError("Add a keyboard shortcut.");
+        return;
+      }
+      const shortcutError = validateShortcut(shortcut);
+      if (shortcutError) {
+        setFormError(shortcutError);
+        return;
+      }
+      padAction = { id: editingPadId || createId(), label, kind: "hotkey", shortcut };
+    } else if (padKind === "open") {
+      if (!target) {
+        setFormError("Add an app name, path, or URL.");
+        return;
+      }
+      padAction = {
+        id: editingPadId || createId(),
+        label,
+        kind: "open",
+        target,
+        arguments: padArguments.trim(),
+      };
+    } else if (padKind === "command") {
+      if (!target) {
+        setFormError("Add a command to run.");
+        return;
+      }
+      padAction = { id: editingPadId || createId(), label, kind: "command", command: target };
+    } else {
+      padAction = {
+        id: editingPadId || createId(),
+        label,
+        kind: "media",
+        action: padMediaAction,
+      };
     }
     setConfig((current) => ({
       ...current,
       profiles: current.profiles.map((profile) => {
         if (profile.id !== editorProfile) return profile;
-        const pad = { id: editingPadId || createId(), label, shortcut };
         const existing = profile.pads.some((item) => item.id === editingPadId);
         return {
           ...profile,
           pads: existing
-            ? profile.pads.map((item) => item.id === editingPadId ? pad : item)
-            : [...profile.pads, pad],
+            ? profile.pads.map((item) => item.id === editingPadId ? padAction : item)
+            : [...profile.pads, padAction],
         };
       }),
     }));
@@ -575,9 +710,34 @@ function App() {
           </View>
           <Text style={styles.brandName}>MacroPad</Text>
         </View>
-        <View style={styles.connectionState}>
-          <View style={[styles.connectionDot, connectionState === "connected" && styles.connectedDot, connectionState === "connecting" && styles.connectingDot]} />
-          <Text style={styles.connectionLabel}>{connectionLabel}</Text>
+        <View style={styles.headerActions}>
+          <View
+            accessibilityLabel={connectionLabel}
+            accessibilityRole="text"
+            style={[
+              styles.connectionDot,
+              connectionState === "connected" && styles.connectedDot,
+              connectionState === "connecting" && styles.connectingDot,
+            ]}
+          />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={view === "edit" ? "Back to shortcuts" : "Edit macros"}
+            onPress={() => setView(view === "edit" ? "deck" : "edit")}
+            hitSlop={8}
+            style={styles.headerButton}
+          >
+            <Ionicons name={view === "edit" ? "grid-outline" : "create-outline"} size={20} color={COLORS.muted} />
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={view === "connect" ? "Back to shortcuts" : "Connect computer"}
+            onPress={() => setView(view === "connect" ? "deck" : "connect")}
+            hitSlop={8}
+            style={styles.headerButton}
+          >
+            <Ionicons name={view === "connect" ? "grid-outline" : "qr-code-outline"} size={20} color={COLORS.muted} />
+          </Pressable>
         </View>
       </View>
     );
@@ -615,68 +775,128 @@ function App() {
   }
 
   function renderDeck() {
+    const mediaStatusLabel = {
+      playing: "Playing",
+      paused: "Paused",
+      stopped: "Stopped",
+      no_media: "No media",
+      unavailable: connectionState === "connected" ? "Status unavailable" : "Offline",
+    }[mediaState.status] || "Status unavailable";
+    const hasMediaDetails = Boolean(mediaState.title || mediaState.artist || mediaState.album);
     return (
       <ScrollView contentContainerStyle={styles.screenContent} keyboardShouldPersistTaps="handled">
-        <View style={styles.titleRow}>
-          <View style={styles.titleCopy}>
-            <Text style={styles.sectionLabel}>ACTIVE APP</Text>
-            <Text accessibilityRole="header" style={styles.title}>{activeProfile.name} controls</Text>
-            <Text style={styles.supportCopy}>
-              {foregroundTitle
-                ? `Focused window: ${foregroundTitle}`
-                : connectionState === "connected"
-                  ? "No active window title was reported by the computer."
-                  : "Connect to your computer to follow its active app."}
+        <View style={styles.shortcutToolbar}>
+          <Text accessibilityRole="header" style={styles.sectionTitle}>Shortcuts</Text>
+          <View style={styles.profilePicker}>
+          {renderProfileChoices(config.activeProfile, (value) => {
+            setConfig((current) => ({ ...current, activeProfile: value }));
+          })}
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Add macro"
+            onPress={() => openPadEditor(null, activeProfile.id)}
+            hitSlop={8}
+            style={styles.addMacroButton}
+          >
+            <Ionicons name="add" size={23} color={COLORS.primaryInk} />
+          </Pressable>
+        </View>
+        <View style={styles.padGrid}>
+          {activeProfile.pads.length === 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => openPadEditor(null, activeProfile.id)}
+              style={styles.emptyState}
+            >
+              <Text style={styles.emptyStateText}>Add your first macro</Text>
+            </Pressable>
+          ) : activeProfile.pads.map((pad) => {
+            const padKind = pad.kind || "hotkey";
+            const detail = padKind === "hotkey"
+              ? pad.shortcut
+              : padKind === "media"
+                ? (MEDIA_ACTIONS.find((action) => action.id === pad.action)?.label || "Media")
+                : padKind === "open"
+                  ? pad.target
+                  : pad.command;
+            const action = padKind === "hotkey"
+              ? { kind: "hotkey", shortcut: pad.shortcut }
+              : padKind === "media"
+                ? { kind: "media", action: pad.action }
+                : padKind === "open"
+                  ? { kind: "open", target: pad.target, arguments: pad.arguments || "" }
+                  : { kind: "command", command: pad.command };
+            const icon = padKind === "open"
+              ? "folder-open-outline"
+              : padKind === "command"
+                ? "terminal-outline"
+                : padKind === "media"
+                  ? "musical-notes-outline"
+                  : PAD_ICONS[pad.id] || "flash-outline";
+            return (
+              <Button
+                key={pad.id}
+                className="flex-col items-start justify-between rounded-xl bg-card shadow-none"
+                variant="secondary"
+                accessibilityLabel={`${pad.label}, ${detail}. Long press to edit.`}
+                onPress={() => sendAction(action)}
+                onLongPress={() => openPadEditor(pad, activeProfile.id)}
+                style={[styles.padButton, { width: padWidth }]}
+              >
+                <Ionicons name={icon} size={19} color={COLORS.accent} />
+                <Text style={styles.padName} numberOfLines={1}>{pad.label}</Text>
+                <Text style={styles.padShortcut} numberOfLines={1}>{detail}</Text>
+              </Button>
+            );
+          })}
+        </View>
+        <View style={styles.mediaPanel}>
+          <View style={styles.mediaInfo}>
+            <View style={styles.mediaStatusRow}>
+              <View
+                style={[
+                  styles.mediaStatusDot,
+                  mediaState.status === "playing" && styles.mediaStatusPlaying,
+                ]}
+              />
+              <Text style={styles.mediaStatusText}>{mediaStatusLabel}</Text>
+              {mediaState.player ? <Text style={styles.mediaPlayer}>{mediaState.player}</Text> : null}
+            </View>
+            <Text style={styles.mediaTitle} numberOfLines={1}>
+              {mediaState.title || (hasMediaDetails
+                ? "Unknown track"
+                : mediaState.status === "no_media"
+                  ? "Nothing playing"
+                  : mediaState.status === "playing"
+                    ? "Playing audio"
+                    : mediaState.status === "paused"
+                      ? "Paused audio"
+                      : "Media")}
             </Text>
+            {hasMediaDetails ? (
+              <Text style={styles.mediaDetails} numberOfLines={1}>
+                {[mediaState.artist, mediaState.album].filter(Boolean).join(" · ")}
+              </Text>
+            ) : mediaState.detail ? (
+              <Text style={styles.mediaDetails} numberOfLines={1}>{mediaState.detail}</Text>
+            ) : null}
+          </View>
+          <View style={styles.mediaControls}>
+            <MediaControl label="Previous track" action="previous" icon="play-skip-back" onPress={sendAction} />
+            <MediaControl
+              label={mediaState.status === "playing" ? "Pause" : "Play"}
+              action="play_pause"
+              icon={mediaState.status === "playing" ? "pause" : "play"}
+              primary
+              onPress={sendAction}
+            />
+            <MediaControl label="Next track" action="next" icon="play-skip-forward" onPress={sendAction} />
+            <MediaControl label="Volume down" action="volume_down" icon="volume-low" onPress={sendAction} />
+            <MediaControl label="Volume up" action="volume_up" icon="volume-high" onPress={sendAction} />
           </View>
         </View>
-        {renderProfileChoices(config.activeProfile, (value) => {
-          setConfig((current) => ({ ...current, activeProfile: value }));
-        })}
-        <View style={landscapeLayout ? styles.deckLandscape : undefined}>
-          <View style={landscapeLayout ? styles.deckPrimary : undefined}>
-            <View style={styles.sectionHeading}>
-              <Text accessibilityRole="header" style={styles.sectionTitle}>Shortcuts</Text>
-              <Pressable accessibilityRole="button" onPress={() => setView("edit")} hitSlop={8}>
-                <Text style={styles.textButton}>Edit deck</Text>
-              </Pressable>
-            </View>
-            <View style={styles.padGrid}>
-              {activeProfile.pads.length === 0 ? (
-                <Text style={styles.emptyState}>No shortcuts in this deck yet. Add one from Edit.</Text>
-              ) : activeProfile.pads.map((pad) => (
-                <Button
-                  key={pad.id}
-                  className="h-[96px] flex-col items-start justify-between rounded-xl bg-card px-3 py-3 shadow-none"
-                  variant="secondary"
-                  accessibilityLabel={`${pad.label}, ${pad.shortcut}. Long press to edit.`}
-                  onPress={() => sendAction({ kind: "hotkey", shortcut: pad.shortcut })}
-                  onLongPress={() => openPadEditor(pad, activeProfile.id)}
-                  style={[styles.padButton, { width: padWidth }]}
-                >
-                  <Ionicons name={PAD_ICONS[pad.id] || "flash-outline"} size={20} color={COLORS.accent} />
-                  <Text style={styles.padName} numberOfLines={1}>{pad.label}</Text>
-                  <Text style={styles.padShortcut}>{pad.shortcut}</Text>
-                </Button>
-              ))}
-            </View>
-          </View>
-          <View style={landscapeLayout ? styles.deckAside : undefined}>
-            <View style={[styles.sectionHeading, styles.mediaHeading]}>
-              <Text accessibilityRole="header" style={styles.sectionTitle}>Media</Text>
-              <Text style={styles.sectionNote}>Computer controls</Text>
-            </View>
-            <View style={styles.mediaControls}>
-              <MediaControl label="Previous track" action="previous" icon="play-skip-back" onPress={sendAction} />
-              <MediaControl label="Play or pause" action="play_pause" icon="play" primary onPress={sendAction} />
-              <MediaControl label="Next track" action="next" icon="play-skip-forward" onPress={sendAction} />
-              <View style={styles.mediaDivider} />
-              <MediaControl label="Volume down" action="volume_down" icon="volume-low" onPress={sendAction} />
-              <MediaControl label="Volume up" action="volume_up" icon="volume-high" onPress={sendAction} />
-            </View>
-            <Text accessibilityLiveRegion="polite" style={[styles.notice, noticeTone === "error" && styles.noticeError]}>{notice}</Text>
-          </View>
-        </View>
+        <Text accessibilityLiveRegion="polite" style={[styles.notice, noticeTone === "error" && styles.noticeError]}>{notice}</Text>
       </ScrollView>
     );
   }
@@ -686,15 +906,12 @@ function App() {
       <ScrollView contentContainerStyle={styles.screenContent} keyboardShouldPersistTaps="handled">
         <View style={[styles.titleRow, styles.editTitleRow]}>
           <View style={styles.titleCopy}>
-            <Text style={styles.sectionLabel}>PERSONALIZE</Text>
-            <Text accessibilityRole="header" style={styles.title}>Edit deck</Text>
-            <Text style={styles.supportCopy}>Shortcuts are saved on this phone.</Text>
+            <Text accessibilityRole="header" style={styles.title}>Macros</Text>
           </View>
-          <PressButton style={styles.primaryButton} textStyle={styles.primaryButtonText} onPress={() => openPadEditor()}>
-            Add shortcut
+          <PressButton style={styles.primaryButton} textStyle={styles.primaryButtonText} onPress={() => openPadEditor(null, editorProfile)}>
+            Add macro
           </PressButton>
         </View>
-        <Text style={styles.fieldLabel}>Editing deck</Text>
         {renderProfileChoices(editorProfile, setEditorProfile)}
         <PressButton variant="outline" style={styles.secondaryButton} textStyle={styles.secondaryButtonText} onPress={() => {
           setProfileName("");
@@ -709,7 +926,15 @@ function App() {
             <View key={pad.id} style={styles.editorRow}>
               <View style={styles.editorCopy}>
                 <Text style={styles.editorName} numberOfLines={1}>{pad.label}</Text>
-                <Text style={styles.editorShortcut}>{pad.shortcut}</Text>
+                <Text style={styles.editorShortcut} numberOfLines={1}>
+                  {(pad.kind || "hotkey") === "hotkey"
+                    ? pad.shortcut
+                    : pad.kind === "open"
+                      ? pad.target
+                      : pad.kind === "command"
+                        ? pad.command
+                        : MEDIA_ACTIONS.find((action) => action.id === pad.action)?.label}
+                </Text>
               </View>
               <PressButton
                 label={`Edit ${pad.label}`}
@@ -804,33 +1029,6 @@ function App() {
     );
   }
 
-  function renderNavigation() {
-    const items = [
-      { id: "deck", label: "Deck", icon: "grid-outline" },
-      { id: "edit", label: "Edit", icon: "create-outline" },
-      { id: "connect", label: "Connect", icon: "qr-code-outline" },
-    ];
-    return (
-      <View style={styles.bottomNav} accessibilityRole="tablist">
-        {items.map((item) => {
-          const selected = view === item.id;
-          return (
-            <Pressable
-              key={item.id}
-              accessibilityRole="tab"
-              accessibilityState={{ selected }}
-              onPress={() => setView(item.id)}
-              style={styles.navButton}
-            >
-              <Ionicons name={item.icon} size={20} color={selected ? COLORS.accent : COLORS.faint} />
-              <Text style={[styles.navLabel, selected && styles.navLabelActive]}>{item.label}</Text>
-            </Pressable>
-          );
-        })}
-      </View>
-    );
-  }
-
   function renderModal() {
     const isPad = modalMode === "pad";
     if (!modalMode) return null;
@@ -846,9 +1044,14 @@ function App() {
           style={styles.modalBackdrop}
         >
           <View style={styles.modalCard}>
+            <ScrollView
+              style={styles.modalScroll}
+              contentContainerStyle={styles.modalScrollContent}
+              keyboardShouldPersistTaps="handled"
+            >
             <View style={styles.modalTitleRow}>
               <Text accessibilityRole="header" style={styles.modalTitle}>
-                {isPad ? editingPadId ? "Edit shortcut" : "Add shortcut" : "New profile"}
+                {isPad ? editingPadId ? "Edit macro" : "Add macro" : "New profile"}
               </Text>
               <Pressable accessibilityRole="button" accessibilityLabel="Close dialog" onPress={() => setModalMode(null)} hitSlop={12}>
                 <Text style={styles.closeIcon}>×</Text>
@@ -856,40 +1059,129 @@ function App() {
             </View>
             {isPad ? (
               <>
-                <Text style={styles.fieldLabel}>Button label</Text>
+                <Text style={styles.modalFieldLabel}>Button label</Text>
                 <Input
-                  accessibilityLabel="Button label"
+                  accessibilityLabel="Macro label"
                   maxLength={24}
                   onChangeText={setPadLabel}
-                  style={styles.input}
+                  placeholder="Name this button"
+                  placeholderTextColor={COLORS.faint}
+                  style={styles.modalInput}
                   value={padLabel}
                 />
-                <Text style={styles.fieldLabel}>Keyboard shortcut</Text>
-                <Input
-                  accessibilityLabel="Keyboard shortcut"
-                  autoCapitalize="words"
-                  maxLength={48}
-                  onChangeText={setPadShortcut}
-                  placeholder="Ctrl+Shift+P"
-                  placeholderTextColor={COLORS.faint}
-                  style={styles.input}
-                  value={padShortcut}
-                />
-                <Text style={styles.fieldHint}>One key, with optional Ctrl, Alt, Shift, or Super modifiers.</Text>
+                <Text style={styles.modalFieldLabel}>Action</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.actionKinds}>
+                  {[
+                    { id: "hotkey", label: "Shortcut" },
+                    { id: "open", label: "Open app/path" },
+                    { id: "command", label: "Command" },
+                    { id: "media", label: "Media" },
+                  ].map((kind) => (
+                    <Pressable
+                      key={kind.id}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: padKind === kind.id }}
+                      onPress={() => setPadKind(kind.id)}
+                      style={[styles.actionKind, padKind === kind.id && styles.actionKindActive]}
+                    >
+                      <Text style={[styles.actionKindText, padKind === kind.id && styles.actionKindTextActive]}>
+                        {kind.label}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
+                {padKind === "hotkey" ? (
+                  <>
+                    <Text style={styles.modalFieldLabel}>Keyboard shortcut</Text>
+                    <Input
+                      accessibilityLabel="Keyboard shortcut"
+                      autoCapitalize="words"
+                      maxLength={48}
+                      onChangeText={setPadShortcut}
+                      placeholder="Ctrl+Shift+P"
+                      placeholderTextColor={COLORS.faint}
+                      style={styles.modalInput}
+                      value={padShortcut}
+                    />
+                    <Text style={styles.fieldHint}>One key with optional Ctrl, Alt, Shift, or Super.</Text>
+                  </>
+                ) : padKind === "open" ? (
+                  <>
+                    <Text style={styles.modalFieldLabel}>App, path, or URL</Text>
+                    <Input
+                      accessibilityLabel="App, path, or URL"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      maxLength={1024}
+                      onChangeText={setPadTarget}
+                      placeholder="firefox, ~/Documents, https://example.com"
+                      placeholderTextColor={COLORS.faint}
+                      style={styles.modalInput}
+                      value={padTarget}
+                    />
+                    <Text style={styles.modalFieldLabel}>App arguments</Text>
+                    <Input
+                      accessibilityLabel="Application arguments"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      maxLength={2048}
+                      onChangeText={setPadArguments}
+                      placeholder="Optional arguments"
+                      placeholderTextColor={COLORS.faint}
+                      style={styles.modalInput}
+                      value={padArguments}
+                    />
+                  </>
+                ) : padKind === "command" ? (
+                  <>
+                    <Text style={styles.modalFieldLabel}>Command and arguments</Text>
+                    <Input
+                      accessibilityLabel="Command and arguments"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      maxLength={2048}
+                      onChangeText={setPadTarget}
+                      placeholder='notify-send "Build finished"'
+                      placeholderTextColor={COLORS.faint}
+                      style={styles.modalInput}
+                      value={padTarget}
+                    />
+                    <Text style={styles.fieldHint}>Runs directly; shell operators are not interpreted.</Text>
+                  </>
+                ) : (
+                  <>
+                    <Text style={styles.modalFieldLabel}>Media action</Text>
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.mediaActionChoices}>
+                      {MEDIA_ACTIONS.map((action) => (
+                        <Pressable
+                          key={action.id}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: padMediaAction === action.id }}
+                          onPress={() => setPadMediaAction(action.id)}
+                          style={[styles.actionKind, padMediaAction === action.id && styles.actionKindActive]}
+                        >
+                          <Text style={[styles.actionKindText, padMediaAction === action.id && styles.actionKindTextActive]}>
+                            {action.label}
+                          </Text>
+                        </Pressable>
+                      ))}
+                    </ScrollView>
+                  </>
+                )}
               </>
             ) : (
               <>
-                <Text style={styles.fieldLabel}>Profile name</Text>
+                <Text style={styles.modalFieldLabel}>Profile name</Text>
                 <Input
                   accessibilityLabel="Profile name"
                   maxLength={24}
                   onChangeText={setProfileName}
                   placeholder="Profile name"
                   placeholderTextColor={COLORS.faint}
-                  style={styles.input}
+                  style={styles.modalInput}
                   value={profileName}
                 />
-                <Text style={styles.fieldLabel}>Active window contains</Text>
+                <Text style={styles.modalFieldLabel}>Active window contains</Text>
                 <Input
                   accessibilityLabel="Active window match keywords"
                   autoCapitalize="none"
@@ -897,21 +1189,22 @@ function App() {
                   onChangeText={setProfileMatch}
                   placeholder="A window title keyword"
                   placeholderTextColor={COLORS.faint}
-                  style={styles.input}
+                  style={styles.modalInput}
                   value={profileMatch}
                 />
                 <Text style={styles.fieldHint}>Add comma-separated words, or leave blank for manual selection.</Text>
               </>
             )}
-            <Text accessibilityLiveRegion="polite" style={styles.formError}>{formError}</Text>
+            <Text accessibilityLiveRegion="polite" style={styles.modalFormError}>{formError}</Text>
             <View style={styles.modalActions}>
               <PressButton variant="outline" style={styles.secondaryButton} textStyle={styles.secondaryButtonText} onPress={() => setModalMode(null)}>
                 Cancel
               </PressButton>
               <PressButton style={styles.primaryButton} textStyle={styles.primaryButtonText} onPress={isPad ? savePad : createProfile}>
-                {isPad ? "Save shortcut" : "Create profile"}
+                {isPad ? "Save macro" : "Create profile"}
               </PressButton>
             </View>
+            </ScrollView>
           </View>
         </KeyboardAvoidingView>
       </Modal>
@@ -975,7 +1268,6 @@ function App() {
         <View style={styles.body}>
           {view === "deck" ? renderDeck() : view === "edit" ? renderEditor() : renderConnection()}
         </View>
-        {renderNavigation()}
         {renderModal()}
         {renderQrScanner()}
         <PortalHost />
@@ -1027,8 +1319,8 @@ const styles = StyleSheet.create({
     width: 260,
   },
   topbar: {
-    minHeight: 58,
-    paddingHorizontal: 20,
+    minHeight: 46,
+    paddingHorizontal: 14,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: COLORS.rule,
     flexDirection: "row",
@@ -1038,7 +1330,7 @@ const styles = StyleSheet.create({
   brand: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    gap: 8,
   },
   brandMark: {
     width: 22,
@@ -1050,7 +1342,7 @@ const styles = StyleSheet.create({
   },
   brandName: {
     color: COLORS.text,
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: "650",
   },
   brandKey: {
@@ -1062,14 +1354,20 @@ const styles = StyleSheet.create({
   brandKeyDim: {
     opacity: 0.58,
   },
-  connectionState: {
+  headerActions: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 12,
+  },
+  headerButton: {
+    width: 34,
+    height: 34,
+    alignItems: "center",
+    justifyContent: "center",
   },
   connectionDot: {
-    width: 7,
-    height: 7,
+    width: 8,
+    height: 8,
     borderRadius: 4,
     backgroundColor: COLORS.faint,
   },
@@ -1084,9 +1382,20 @@ const styles = StyleSheet.create({
     fontSize: 12,
   },
   screenContent: {
-    paddingHorizontal: 20,
-    paddingTop: 26,
-    paddingBottom: 24,
+    paddingHorizontal: 16,
+    paddingTop: 6,
+    paddingBottom: 10,
+  },
+  shortcutToolbar: {
+    minHeight: 36,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 4,
+  },
+  profilePicker: {
+    flex: 1,
+    minWidth: 0,
   },
   titleRow: {
     marginBottom: 18,
@@ -1118,14 +1427,15 @@ const styles = StyleSheet.create({
     lineHeight: 19,
   },
   profileChoices: {
-    gap: 8,
-    paddingBottom: 5,
+    flexGrow: 1,
+    gap: 6,
+    paddingBottom: 2,
   },
   profileChoice: {
-    minHeight: 44,
+    minHeight: 34,
     justifyContent: "center",
-    paddingHorizontal: 13,
-    borderRadius: 8,
+    paddingHorizontal: 11,
+    borderRadius: 6,
     backgroundColor: COLORS.surface,
   },
   profileChoiceActive: {
@@ -1133,81 +1443,128 @@ const styles = StyleSheet.create({
   },
   profileChoiceText: {
     color: COLORS.muted,
-    fontSize: 12,
+    fontSize: 11,
   },
   profileChoiceTextActive: {
     color: COLORS.text,
     fontWeight: "600",
   },
   sectionHeading: {
-    minHeight: 42,
-    marginTop: 16,
-    marginBottom: 6,
+    minHeight: 32,
+    marginTop: 4,
+    marginBottom: 4,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
   sectionTitle: {
     color: COLORS.text,
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: "600",
   },
-  textButton: {
-    color: COLORS.muted,
-    fontSize: 13,
+  addMacroButton: {
+    width: 34,
+    height: 34,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 6,
+    backgroundColor: COLORS.primary,
   },
   padGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 10,
+    justifyContent: "flex-start",
+    gap: 8,
   },
   padButton: {
-    minHeight: 88,
-    padding: 12,
-    borderRadius: 12,
+    minHeight: 76,
+    padding: 9,
+    borderRadius: 8,
     backgroundColor: COLORS.surface,
     justifyContent: "space-between",
   },
   padName: {
     color: COLORS.text,
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: "600",
     lineHeight: 17,
   },
   padShortcut: {
     color: COLORS.accent,
-    fontSize: 11,
+    fontSize: 10,
     fontVariant: ["tabular-nums"],
   },
   emptyState: {
-    paddingVertical: 18,
-    color: COLORS.muted,
-    fontSize: 13,
+    minHeight: 72,
+    justifyContent: "center",
+    paddingHorizontal: 12,
+    borderRadius: 8,
+    backgroundColor: COLORS.surface,
   },
-  mediaHeading: {
-    marginTop: 22,
-  },
-  sectionNote: {
+  emptyStateText: {
     color: COLORS.muted,
     fontSize: 12,
   },
-  mediaControls: {
-    minHeight: 66,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-    borderRadius: 12,
+  mediaPanel: {
+    minHeight: 78,
+    marginTop: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
     backgroundColor: COLORS.surface,
     flexDirection: "row",
-    flexWrap: "wrap",
     alignItems: "center",
-    justifyContent: "space-between",
+    gap: 6,
+  },
+  mediaControls: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+  mediaInfo: {
+    flex: 1,
+    minWidth: 72,
+    gap: 3,
+  },
+  mediaStatusRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  mediaStatusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: COLORS.faint,
+  },
+  mediaStatusPlaying: {
+    backgroundColor: COLORS.accent,
+  },
+  mediaStatusText: {
+    color: COLORS.muted,
+    fontSize: 10,
+    fontWeight: "550",
+  },
+  mediaPlayer: {
+    flexShrink: 1,
+    color: COLORS.faint,
+    fontSize: 10,
+  },
+  mediaTitle: {
+    color: COLORS.text,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  mediaDetails: {
+    color: COLORS.muted,
+    fontSize: 10,
   },
   mediaButton: {
-    width: 46,
-    height: 46,
+    width: 36,
+    height: 38,
     alignItems: "center",
     justifyContent: "center",
-    borderRadius: 23,
+    borderRadius: 19,
   },
   mediaPrimary: {
     backgroundColor: COLORS.primary,
@@ -1218,61 +1575,39 @@ const styles = StyleSheet.create({
   mediaPrimaryPressed: {
     backgroundColor: "#e6e6e6",
   },
-  mediaSymbol: {
-    color: COLORS.muted,
-    fontSize: 17,
-    fontWeight: "600",
-  },
-  mediaSymbolPrimary: {
-    color: COLORS.primaryInk,
-    fontSize: 16,
-  },
-  mediaDivider: {
-    width: StyleSheet.hairlineWidth,
-    height: 28,
-    backgroundColor: COLORS.border,
-    marginHorizontal: 4,
-  },
   notice: {
-    minHeight: 21,
-    marginTop: 12,
+    minHeight: 15,
+    marginTop: 5,
     color: COLORS.muted,
     fontSize: 12,
   },
   noticeError: {
     color: COLORS.negative,
   },
-  bottomNav: {
-    minHeight: 62,
-    paddingHorizontal: 12,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: COLORS.rule,
-    backgroundColor: COLORS.ground,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-around",
+  actionKinds: {
+    gap: 6,
   },
-  navButton: {
-    minWidth: 72,
-    minHeight: 50,
+  mediaActionChoices: {
+    gap: 6,
+  },
+  actionKind: {
+    minHeight: 34,
+    paddingHorizontal: 10,
     alignItems: "center",
     justifyContent: "center",
-    gap: 2,
+    borderRadius: 6,
+    backgroundColor: COLORS.raised,
   },
-  navIcon: {
-    color: COLORS.faint,
-    fontSize: 19,
-    lineHeight: 22,
+  actionKindActive: {
+    backgroundColor: COLORS.primary,
   },
-  navIconActive: {
-    color: COLORS.accent,
-  },
-  navLabel: {
-    color: COLORS.faint,
+  actionKindText: {
+    color: COLORS.muted,
     fontSize: 11,
   },
-  navLabelActive: {
-    color: COLORS.text,
+  actionKindTextActive: {
+    color: COLORS.primaryInk,
+    fontWeight: "600",
   },
   editTitleRow: {
     alignItems: "center",
@@ -1418,11 +1753,41 @@ const styles = StyleSheet.create({
   modalCard: {
     width: "100%",
     maxWidth: 440,
-    padding: 22,
+    maxHeight: "96%",
+    padding: 16,
     borderWidth: 1,
     borderColor: COLORS.border,
     borderRadius: 16,
     backgroundColor: COLORS.surface,
+  },
+  modalScroll: {
+    flexShrink: 1,
+  },
+  modalScrollContent: {
+    flexGrow: 1,
+  },
+  modalFieldLabel: {
+    marginTop: 8,
+    marginBottom: 4,
+    color: COLORS.text,
+    fontSize: 13,
+    fontWeight: "550",
+  },
+  modalInput: {
+    minHeight: 38,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    borderColor: "#444444",
+    borderRadius: 8,
+    backgroundColor: COLORS.surface,
+    color: COLORS.text,
+    fontSize: 14,
+  },
+  modalFormError: {
+    minHeight: 12,
+    marginTop: 4,
+    color: COLORS.negative,
+    fontSize: 12,
   },
   modalTitleRow: {
     flexDirection: "row",
@@ -1447,7 +1812,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
   },
   modalActions: {
-    marginTop: 8,
+    marginTop: 4,
     flexDirection: "row",
     justifyContent: "flex-end",
     gap: 10,

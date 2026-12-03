@@ -88,6 +88,18 @@ class ShortcutValidationTests(unittest.TestCase):
             ["29:1", "42:1", "25:1", "25:0", "42:0", "29:0"],
         )
 
+    def test_builtin_macro_shortcuts_are_supported(self):
+        shortcuts = (
+            "Ctrl+Shift+Tab",
+            "Ctrl+Shift+S",
+            "Ctrl+slash",
+            "Alt+Shift+Down",
+        )
+        for shortcut in shortcuts:
+            with self.subTest(shortcut=shortcut):
+                keys = companion.shortcut_keys(shortcut)
+                self.assertTrue(all(key in companion.WAYLAND_KEY_CODES for key in keys))
+
     def test_wayland_play_pause_dispatches_ydotool_media_key(self):
         process = SimpleNamespace(
             returncode=0,
@@ -140,6 +152,122 @@ class ShortcutValidationTests(unittest.TestCase):
                             )
 
         asyncio.run(run_action())
+
+    def test_command_is_split_into_arguments_without_a_shell(self):
+        async def run_action():
+            with patch.object(companion.shutil, "which", return_value="/usr/bin/echo"):
+                with patch.object(
+                    companion,
+                    "start_program",
+                    new=AsyncMock(return_value="Started /usr/bin/echo."),
+                ) as start:
+                    result = await companion.dispatch_program_action(
+                        {
+                            "kind": "command",
+                            "command": "echo 'done; touch should-not-run'",
+                        }
+                    )
+            start.assert_awaited_once_with(
+                ["/usr/bin/echo", "done; touch should-not-run"],
+                "/usr/bin/echo",
+            )
+            return result
+
+        self.assertEqual(asyncio.run(run_action()), "Started /usr/bin/echo.")
+
+    def test_command_rejects_missing_executable_and_unclosed_quotes(self):
+        async def run_missing():
+            with patch.object(companion.shutil, "which", return_value=None):
+                with self.assertRaisesRegex(ValueError, "Command not found"):
+                    await companion.dispatch_program_action(
+                        {"kind": "command", "command": "missing-macropad-command"}
+                    )
+
+        async def run_unclosed():
+            with self.assertRaisesRegex(ValueError, "Could not parse command"):
+                await companion.dispatch_program_action(
+                    {"kind": "command", "command": "echo 'unfinished"}
+                )
+
+        asyncio.run(run_missing())
+        asyncio.run(run_unclosed())
+
+    def test_open_url_rejects_unsupported_schemes(self):
+        async def run_action():
+            with self.assertRaisesRegex(ValueError, "Only http, https"):
+                await companion.dispatch_program_action(
+                    {"kind": "open", "target": "javascript:alert(1)"}
+                )
+
+        asyncio.run(run_action())
+
+    def test_open_url_uses_xdg_open_with_a_single_argument(self):
+        async def run_action():
+            with patch.object(companion.shutil, "which", return_value="/usr/bin/xdg-open"):
+                with patch.object(
+                    companion,
+                    "start_program",
+                    new=AsyncMock(return_value="Started the URL."),
+                ) as start:
+                    result = await companion.dispatch_program_action(
+                        {"kind": "open", "target": "https://example.com/a?x=1&y=2"}
+                    )
+            start.assert_awaited_once_with(
+                ["/usr/bin/xdg-open", "https://example.com/a?x=1&y=2"],
+                "the URL",
+            )
+            return result
+
+        self.assertEqual(asyncio.run(run_action()), "Started the URL.")
+
+    def test_media_state_reports_real_player_status_and_metadata(self):
+        results = [
+            SimpleNamespace(returncode=0, stdout="spotify\n"),
+            SimpleNamespace(returncode=0, stdout="Paused\n"),
+            SimpleNamespace(
+                returncode=0,
+                stdout="Night Drive\tMira\tAfter Hours\n",
+            ),
+        ]
+        with patch.object(companion.shutil, "which", return_value="/usr/bin/playerctl"):
+            with patch.object(companion.subprocess, "run", side_effect=results) as run:
+                state = companion.current_media_state()
+        self.assertEqual(
+            state,
+            {
+                "status": "paused",
+                "title": "Night Drive",
+                "artist": "Mira",
+                "album": "After Hours",
+                "player": "spotify",
+            },
+        )
+        self.assertEqual(run.call_count, 3)
+
+    def test_media_state_is_unavailable_when_playerctl_is_missing(self):
+        with patch.object(companion.shutil, "which", return_value=None):
+            self.assertEqual(
+                companion.current_media_state(),
+                {
+                    "status": "unavailable",
+                    "detail": "Install playerctl to read playback status.",
+                },
+            )
+
+    def test_media_state_does_not_guess_when_a_listed_player_cannot_be_read(self):
+        results = [
+            SimpleNamespace(returncode=0, stdout="spotify\n"),
+            SimpleNamespace(returncode=1, stdout=""),
+        ]
+        with patch.object(companion.shutil, "which", return_value="/usr/bin/playerctl"):
+            with patch.object(companion.subprocess, "run", side_effect=results):
+                self.assertEqual(
+                    companion.current_media_state(),
+                    {
+                        "status": "unavailable",
+                        "detail": "Could not read the active media player.",
+                    },
+                )
 
 
 class AdbWatcherTests(unittest.IsolatedAsyncioTestCase):
@@ -220,6 +348,27 @@ class CompanionHttpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(paired["title"], "Test window")
             await ws.close()
 
+    async def test_pairing_streams_current_media_metadata_and_status(self):
+        state = {
+            "status": "paused",
+            "title": "Night Drive",
+            "artist": "Mira",
+            "album": "After Hours",
+            "player": "spotify",
+        }
+        with patch.object(companion, "active_window_title", return_value="Test window"):
+            with patch.object(companion, "current_media_state", return_value=state):
+                ws = await self.client.ws_connect("/ws")
+                await ws.receive_json()
+                await ws.send_json({"type": "pair", "pin": companion.PAIRING_PIN})
+                await ws.receive_json()
+                media = await ws.receive_json()
+                self.assertEqual(
+                    media,
+                    {"type": "media_state", **state},
+                )
+                await ws.close()
+
     async def test_action_success_acknowledges_the_matching_action_id(self):
         with patch.object(companion, "active_window_title", return_value="Test window"):
             with patch.object(
@@ -239,6 +388,8 @@ class CompanionHttpTests(unittest.IsolatedAsyncioTestCase):
                     }
                 )
                 response = await ws.receive_json()
+                while response["type"] != "action_result":
+                    response = await ws.receive_json()
                 self.assertEqual(
                     response,
                     {
@@ -269,6 +420,8 @@ class CompanionHttpTests(unittest.IsolatedAsyncioTestCase):
                     }
                 )
                 response = await ws.receive_json()
+                while response["type"] != "action_result":
+                    response = await ws.receive_json()
                 self.assertEqual(response["type"], "action_result")
                 self.assertFalse(response["ok"])
                 self.assertEqual(response["action_id"], "tap-43")

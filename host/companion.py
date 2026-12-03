@@ -8,12 +8,14 @@ import ipaddress
 import json
 import os
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
 from collections import defaultdict
 from typing import Any
+from urllib.parse import urlparse
 
 import qrcode
 from aiohttp import web
@@ -60,6 +62,7 @@ MEDIA_KEYS = {
     "volume_down": "XF86AudioLowerVolume",
     "mute": "XF86AudioMute",
 }
+MEDIA_ACTION_NAMES = set(MEDIA_KEYS)
 WAYLAND_KEY_CODES = {
     **dict(zip("1234567890", (2, 3, 4, 5, 6, 7, 8, 9, 10, 11))),
     **dict(
@@ -188,10 +191,16 @@ async def dispatch_action(action: Any) -> str:
         keys = shortcut_keys(action.get("shortcut"))
     elif kind == "media":
         media_action = action.get("action")
-        key = MEDIA_KEYS.get(media_action) if isinstance(media_action, str) else None
+        key = (
+            MEDIA_KEYS.get(media_action)
+            if isinstance(media_action, str) and media_action in MEDIA_ACTION_NAMES
+            else None
+        )
         if key is None:
             raise ValueError("That media action is not supported.")
         keys = [key]
+    elif kind in {"open", "command"}:
+        return await dispatch_program_action(action)
     else:
         raise ValueError("That action type is not supported.")
 
@@ -245,6 +254,168 @@ async def dispatch_action(action: Any) -> str:
         detail = stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(detail or f"{input_tool} could not send that action.")
     return "+".join(keys)
+
+
+async def start_program(argv: list[str], description: str) -> str:
+    if not argv:
+        raise ValueError("Choose an application or command to run.")
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as error:
+        raise RuntimeError(f"Could not start {argv[0]}: {error}") from error
+
+    try:
+        return_code = await asyncio.wait_for(process.wait(), timeout=0.3)
+    except asyncio.TimeoutError:
+        return f"Started {description}."
+    if return_code:
+        raise RuntimeError(f"{argv[0]} exited with status {return_code}.")
+    return f"Started {description}."
+
+
+def parse_arguments(value: Any, field_name: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, str) or len(value) > 2048:
+        raise ValueError(f"{field_name} must be a text value under 2048 characters.")
+    try:
+        return shlex.split(value)
+    except ValueError as error:
+        raise ValueError(f"Could not parse {field_name}: {error}") from error
+
+
+async def dispatch_program_action(action: dict[str, Any]) -> str:
+    kind = action.get("kind")
+    if kind == "command":
+        command = action.get("command")
+        if not isinstance(command, str) or not command.strip() or len(command) > 2048:
+            raise ValueError("Enter a command under 2048 characters.")
+        argv = parse_arguments(command, "command")
+        if not argv:
+            raise ValueError("Enter a command to run.")
+        executable = shutil.which(argv[0])
+        if executable is None and not (
+            os.path.isabs(argv[0]) and os.access(argv[0], os.X_OK)
+        ):
+            raise ValueError(f"Command not found: {argv[0]}")
+        argv[0] = executable or argv[0]
+        return await start_program(argv, argv[0])
+
+    target = action.get("target")
+    if not isinstance(target, str) or not target.strip() or len(target) > 1024:
+        raise ValueError("Enter an application, path, or URL under 1024 characters.")
+    target = os.path.expanduser(target.strip())
+    arguments = parse_arguments(action.get("arguments"), "application arguments")
+    parsed_url = urlparse(target)
+    if parsed_url.scheme:
+        if parsed_url.scheme not in {"http", "https", "mailto", "file"}:
+            raise ValueError("Only http, https, mailto, and file URLs can be opened.")
+        if arguments:
+            raise ValueError("Arguments are only supported when opening an application.")
+        opener = shutil.which("xdg-open")
+        if opener is None:
+            raise RuntimeError("xdg-open is required to open paths and URLs.")
+        return await start_program([opener, target], "the URL")
+
+    executable = shutil.which(target)
+    if executable is not None or (
+        os.path.isabs(target) and os.access(target, os.X_OK)
+    ):
+        return await start_program([executable or target, *arguments], "the application")
+
+    if os.path.exists(target):
+        if arguments:
+            raise ValueError("Arguments are only supported when opening an application.")
+        opener = shutil.which("xdg-open")
+        if opener is None:
+            raise RuntimeError("xdg-open is required to open paths.")
+        return await start_program([opener, target], "the path")
+
+    raise ValueError(f"Application or path not found: {target}")
+
+
+def current_media_state() -> dict[str, str]:
+    playerctl = shutil.which("playerctl")
+    if playerctl is None:
+        return {
+            "status": "unavailable",
+            "detail": "Install playerctl to read playback status.",
+        }
+
+    try:
+        players = subprocess.run(
+            [playerctl, "-l"],
+            capture_output=True,
+            text=True,
+            timeout=1,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {"status": "unavailable", "detail": "Could not query media players."}
+    if players.returncode and not players.stdout.strip():
+        return {"status": "no_media"}
+
+    sessions: list[dict[str, str]] = []
+    for player in players.stdout.splitlines():
+        player = player.strip()
+        if not player:
+            continue
+        try:
+            status_result = subprocess.run(
+                [playerctl, "-p", player, "status"],
+                capture_output=True,
+                text=True,
+                timeout=1,
+                check=False,
+            )
+            if status_result.returncode:
+                continue
+            status = status_result.stdout.strip().lower()
+            if status not in {"playing", "paused", "stopped"}:
+                continue
+            metadata_result = subprocess.run(
+                [
+                    playerctl,
+                    "-p",
+                    player,
+                    "metadata",
+                    "--format",
+                    "{{title}}\t{{artist}}\t{{album}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        metadata = metadata_result.stdout.rstrip("\n").split("\t", 2)
+        metadata.extend([""] * (3 - len(metadata)))
+        sessions.append(
+            {
+                "status": status,
+                "title": metadata[0],
+                "artist": metadata[1],
+                "album": metadata[2],
+                "player": player,
+            }
+        )
+
+    for preferred_status in ("playing", "paused", "stopped"):
+        for session in sessions:
+            if session["status"] == preferred_status:
+                return session
+    if players.stdout.strip():
+        return {
+            "status": "unavailable",
+            "detail": "Could not read the active media player.",
+        }
+    return {"status": "no_media"}
 
 
 async def adb_device_watcher(_: web.Application) -> None:
@@ -345,6 +516,16 @@ async def foreground_watcher(
             await send_json(ws, {"type": "foreground", "title": title})
 
 
+async def media_watcher(ws: web.WebSocketResponse) -> None:
+    previous_state: dict[str, str] | None = None
+    while not ws.closed:
+        state = await asyncio.to_thread(current_media_state)
+        if state != previous_state:
+            await send_json(ws, {"type": "media_state", **state})
+            previous_state = state
+        await asyncio.sleep(1)
+
+
 async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
     global paired_client
 
@@ -363,7 +544,7 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
 
     await send_json(ws, {"type": "pair_required"})
     paired = False
-    watcher: asyncio.Task[None] | None = None
+    watchers: list[asyncio.Task[None]] = []
     try:
         async for message in ws:
             if message.type != web.WSMsgType.TEXT:
@@ -415,7 +596,8 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                         "title": title,
                     },
                 )
-                watcher = asyncio.create_task(foreground_watcher(ws, title))
+                watchers.append(asyncio.create_task(foreground_watcher(ws, title)))
+                watchers.append(asyncio.create_task(media_watcher(ws)))
                 continue
 
             if payload.get("type") == "action":
@@ -423,7 +605,7 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                 if not isinstance(action_id, (str, int)) or len(str(action_id)) > 80:
                     action_id = None
                 try:
-                    key_sequence = await dispatch_action(payload.get("action"))
+                    action_result = await dispatch_action(payload.get("action"))
                 except (ValueError, RuntimeError) as error:
                     await send_json(
                         ws,
@@ -441,7 +623,7 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                         "type": "action_result",
                         "ok": True,
                         "action_id": action_id,
-                        "key": key_sequence,
+                        "key": action_result,
                     },
                 )
             elif payload.get("type") == "ping":
@@ -449,9 +631,10 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
             else:
                 await send_json(ws, {"type": "error", "message": "That message type is not supported."})
     finally:
-        if watcher is not None:
+        for watcher in watchers:
             watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
+        if watchers:
+            await asyncio.gather(*watchers, return_exceptions=True)
         if paired_client is ws:
             paired_client = None
         await ws.close()
