@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""Wi-Fi companion for the MacroPad Expo client (Linux/X11)."""
+"""Wi-Fi and ADB companion for the MacroPad Expo client (Linux/X11)."""
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
+import os
 import secrets
 import shutil
 import socket
 import subprocess
+import sys
 from collections import defaultdict
 from typing import Any
 
+import qrcode
 from aiohttp import web
 
 
 PORT = 8765
 PAIRING_PIN = f"{secrets.randbelow(1_000_000):06d}"
+ADB_WATCHER_KEY = web.AppKey("adb_watcher", asyncio.Task)
 ALLOWED_MODIFIERS = {"ctrl", "alt", "shift", "super"}
 ALLOWED_KEYS = (
     {chr(code) for code in range(ord("a"), ord("z") + 1)}
@@ -54,6 +59,50 @@ MEDIA_KEYS = {
     "volume_up": "XF86AudioRaiseVolume",
     "volume_down": "XF86AudioLowerVolume",
     "mute": "XF86AudioMute",
+}
+WAYLAND_KEY_CODES = {
+    **dict(zip("1234567890", (2, 3, 4, 5, 6, 7, 8, 9, 10, 11))),
+    **dict(
+        zip(
+            "qwertyuiopasdfghjklzxcvbnm",
+            (16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 30, 31, 32, 33, 34, 35, 36, 37, 38, 44, 45, 46, 47, 48, 49, 50),
+        )
+    ),
+    **{f"f{number}": 58 + number for number in range(1, 11)},
+    "f11": 87,
+    "f12": 88,
+    "space": 57,
+    "enter": 28,
+    "tab": 15,
+    "esc": 1,
+    "delete": 111,
+    "backspace": 14,
+    "up": 103,
+    "down": 108,
+    "left": 105,
+    "right": 106,
+    "home": 102,
+    "end": 107,
+    "page_up": 104,
+    "page_down": 109,
+    "grave": 41,
+    "comma": 51,
+    "period": 52,
+    "slash": 53,
+    "semicolon": 39,
+    "bracketleft": 26,
+    "bracketright": 27,
+    "print": 99,
+    "ctrl": 29,
+    "alt": 56,
+    "shift": 42,
+    "super": 125,
+    "XF86AudioPlay": 164,
+    "XF86AudioPrev": 165,
+    "XF86AudioNext": 163,
+    "XF86AudioRaiseVolume": 115,
+    "XF86AudioLowerVolume": 114,
+    "XF86AudioMute": 113,
 }
 failed_pairings: defaultdict[str, int] = defaultdict(int)
 paired_client: web.WebSocketResponse | None = None
@@ -113,6 +162,23 @@ def shortcut_keys(shortcut: Any) -> list[str]:
     return [*modifiers, key]
 
 
+def wayland_session() -> bool:
+    return os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or bool(
+        os.environ.get("WAYLAND_DISPLAY")
+    )
+
+
+def wayland_key_sequence(keys: list[str]) -> list[str]:
+    codes = [WAYLAND_KEY_CODES[key] for key in keys]
+    modifiers, key_code = codes[:-1], codes[-1]
+    return [
+        *(f"{code}:1" for code in modifiers),
+        f"{key_code}:1",
+        f"{key_code}:0",
+        *(f"{code}:0" for code in reversed(modifiers)),
+    ]
+
+
 async def dispatch_action(action: Any) -> str:
     if not isinstance(action, dict):
         raise ValueError("The action payload is invalid.")
@@ -129,26 +195,135 @@ async def dispatch_action(action: Any) -> str:
     else:
         raise ValueError("That action type is not supported.")
 
-    xdotool = shutil.which("xdotool")
-    if xdotool is None:
-        raise RuntimeError("xdotool is required to send desktop actions.")
-
-    try:
-        process = await asyncio.create_subprocess_exec(
+    if wayland_session():
+        input_tool = "ydotool"
+        ydotool = shutil.which(input_tool)
+        if ydotool is None:
+            raise RuntimeError("ydotool is required for Wayland. Install ydotool and start ydotoold.")
+        socket_path = os.environ.get("YDOTOOL_SOCKET")
+        if not socket_path:
+            runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+            socket_path = (
+                os.path.join(runtime_dir, ".ydotool_socket")
+                if runtime_dir
+                else "/tmp/.ydotool_socket"
+            )
+        if not os.path.exists(socket_path):
+            raise RuntimeError(
+                "ydotoold is not running. Start it with "
+                "`systemctl --user start ydotool.service`."
+            )
+        command = [
+            ydotool,
+            "key",
+            "--key-delay",
+            "0",
+            *wayland_key_sequence(keys),
+        ]
+    else:
+        input_tool = "xdotool"
+        xdotool = shutil.which(input_tool)
+        if xdotool is None:
+            raise RuntimeError("xdotool is required to send desktop actions.")
+        command = [
             xdotool,
             "key",
             "--clearmodifiers",
             "+".join(keys),
+        ]
+
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
     except OSError as error:
-        raise RuntimeError(f"Could not start xdotool: {error}") from error
+        raise RuntimeError(f"Could not start {input_tool}: {error}") from error
     _, stderr = await process.communicate()
     if process.returncode:
         detail = stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(detail or "xdotool could not send that shortcut.")
+        raise RuntimeError(detail or f"{input_tool} could not send that action.")
     return "+".join(keys)
+
+
+async def adb_device_watcher(_: web.Application) -> None:
+    adb = shutil.which("adb")
+    if adb is None:
+        return
+
+    active_devices: set[str] = set()
+    unauthorized_devices: set[str] = set()
+    last_errors: dict[str, str] = {}
+    while True:
+        try:
+            process = await asyncio.create_subprocess_exec(
+                adb,
+                "devices",
+                "-l",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=3)
+            if process.returncode:
+                raise RuntimeError(stderr.decode("utf-8", errors="replace").strip())
+            device_states = {
+                fields[0]: fields[1]
+                for line in stdout.decode("utf-8", errors="replace").splitlines()[1:]
+                if len(fields := line.split()) >= 2
+            }
+            devices = {serial for serial, state in device_states.items() if state == "device"}
+            unauthorized = {
+                serial for serial, state in device_states.items() if state == "unauthorized"
+            }
+            if unauthorized - unauthorized_devices:
+                print(
+                    "Accept the USB debugging prompt on the Android phone to enable wired pairing.",
+                    file=sys.stderr,
+                )
+            unauthorized_devices = unauthorized
+            active_devices.intersection_update(devices)
+            for serial in sorted(devices - active_devices):
+                reverse = await asyncio.create_subprocess_exec(
+                    adb,
+                    "-s",
+                    serial,
+                    "reverse",
+                    f"tcp:{PORT}",
+                    f"tcp:{PORT}",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, reverse_error = await asyncio.wait_for(reverse.communicate(), timeout=3)
+                if reverse.returncode:
+                    detail = reverse_error.decode("utf-8", errors="replace").strip()
+                    if last_errors.get(serial) != detail:
+                        print(f"Could not enable USB for an Android device: {detail}", file=sys.stderr)
+                    last_errors[serial] = detail
+                    continue
+                active_devices.add(serial)
+                last_errors.pop(serial, None)
+                print("USB connection ready for an Android device.")
+        except (OSError, RuntimeError, asyncio.TimeoutError) as error:
+            detail = str(error) or "ADB command timed out."
+            if last_errors.get("adb") != detail:
+                print(f"USB auto-connect could not check ADB: {detail}", file=sys.stderr)
+            last_errors["adb"] = detail
+        await asyncio.sleep(2)
+
+
+async def start_adb_watcher(app: web.Application) -> None:
+    if shutil.which("adb") is None:
+        print("ADB not found. USB auto-connect is unavailable; Wi-Fi pairing still works.")
+        return
+    app[ADB_WATCHER_KEY] = asyncio.create_task(adb_device_watcher(app))
+
+
+async def stop_adb_watcher(app: web.Application) -> None:
+    watcher = app.get(ADB_WATCHER_KEY)
+    if watcher is not None:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
 
 
 async def send_json(
@@ -244,12 +419,31 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                 continue
 
             if payload.get("type") == "action":
+                action_id = payload.get("action_id")
+                if not isinstance(action_id, (str, int)) or len(str(action_id)) > 80:
+                    action_id = None
                 try:
                     key_sequence = await dispatch_action(payload.get("action"))
                 except (ValueError, RuntimeError) as error:
-                    await send_json(ws, {"type": "error", "message": str(error)})
+                    await send_json(
+                        ws,
+                        {
+                            "type": "action_result",
+                            "ok": False,
+                            "action_id": action_id,
+                            "message": str(error),
+                        },
+                    )
                     continue
-                await send_json(ws, {"type": "action_result", "ok": True, "key": key_sequence})
+                await send_json(
+                    ws,
+                    {
+                        "type": "action_result",
+                        "ok": True,
+                        "action_id": action_id,
+                        "key": key_sequence,
+                    },
+                )
             elif payload.get("type") == "ping":
                 await send_json(ws, {"type": "pong"})
             else:
@@ -268,22 +462,48 @@ async def health_handler(_: web.Request) -> web.Response:
     return web.json_response({"status": "ok"})
 
 
+async def usb_pairing_handler(request: web.Request) -> web.Response:
+    try:
+        remote = ipaddress.ip_address(request.remote or "")
+    except ValueError:
+        raise web.HTTPForbidden(text="USB pairing is available only through a local ADB reverse connection.")
+    if not remote.is_loopback:
+        raise web.HTTPForbidden(text="USB pairing is available only through a local ADB reverse connection.")
+    return web.json_response({"pin": PAIRING_PIN})
+
+
 def create_app() -> web.Application:
     app = web.Application(client_max_size=16 * 1024)
     app.router.add_get("/health", health_handler)
+    app.router.add_get("/usb-pairing", usb_pairing_handler)
     app.router.add_get("/ws", websocket_handler)
+    app.on_startup.append(start_adb_watcher)
+    app.on_cleanup.append(stop_adb_watcher)
     return app
 
 
+def print_pairing_qr(address: str) -> None:
+    payload = json.dumps(
+        {"type": "macropad-pair", "address": address, "pin": PAIRING_PIN},
+        separators=(",", ":"),
+    )
+    qr = qrcode.QRCode(box_size=1, border=2)
+    qr.add_data(payload)
+    qr.make(fit=True)
+    qr.print_ascii(out=sys.stdout, tty=sys.stdout.isatty(), invert=True)
+
+
 def main() -> None:
-    if not shutil.which("xdotool"):
-        raise SystemExit(
-            "xdotool was not found. Install it to control desktop shortcuts."
-        )
+    input_tool = "ydotool" if wayland_session() else "xdotool"
+    if not shutil.which(input_tool):
+        raise SystemExit(f"{input_tool} was not found. Install it to control desktop shortcuts.")
     address = lan_address()
-    print(f"Companion address (enter this in the phone app): http://{address}:{PORT}")
+    print(f"Companion address: http://{address}:{PORT}")
     print(f"Pairing PIN: {PAIRING_PIN}")
-    print("Keep this companion on a trusted private network.")
+    print("Scan this QR code from MacroPad to pair over Wi-Fi:")
+    print_pairing_qr(f"http://{address}:{PORT}")
+    print("Keep Wi-Fi pairing on a trusted private network.")
+    print("Connect an Android phone with USB debugging enabled for automatic wired pairing.")
     web.run_app(create_app(), host="0.0.0.0", port=PORT, print=None)
 
 

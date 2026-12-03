@@ -3,9 +3,20 @@
     "name": "MacroPad",
     "slug": "macropad",
     "version": "1.0.0",
-    "orientation": "portrait",
+    "orientation": "landscape",
+    "statusBar": {
+      "hidden": true,
+      "barStyle": "light-content"
+    },
     "userInterfaceStyle": "dark",
     "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow MacroPad to scan a computer pairing QR code.",
+          "recordAudioAndroid": false
+        }
+      ],
       [
         "expo-build-properties",
         {

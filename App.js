@@ -1,6 +1,9 @@
 import "./global.css";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { PortalHost } from "@rn-primitives/portal";
+import { Ionicons } from "@expo/vector-icons";
+import { CameraView, useCameraPermissions } from "expo-camera";
+import { NavigationBar } from "expo-navigation-bar";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
@@ -11,17 +14,41 @@ import {
   Modal,
   Platform,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StatusBar,
   StyleSheet,
   View,
   useWindowDimensions,
 } from "react-native";
+import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { colors as COLORS } from "./lib/theme";
 
 const STORAGE_KEY = "macropad.deck.v1";
 const HOST_STORAGE_KEY = "macropad.host.v1";
+const PAD_ICONS = {
+  save: "save-outline",
+  undo: "arrow-undo-outline",
+  redo: "arrow-redo-outline",
+  copy: "copy-outline",
+  paste: "clipboard-outline",
+  find: "search-outline",
+  "new-tab": "add-outline",
+  "close-tab": "close-outline",
+  "reopen-tab": "refresh-outline",
+  address: "globe-outline",
+  "find-page": "search-outline",
+  refresh: "refresh-outline",
+  palette: "color-wand-outline",
+  "save-file": "save-outline",
+  terminal: "terminal-outline",
+  "editor-find": "search-outline",
+  sidebar: "browsers-outline",
+  "quick-open": "folder-open-outline",
+  play: "play-outline",
+  mute: "volume-mute-outline",
+  "volume-up": "volume-high-outline",
+  "volume-down": "volume-low-outline",
+};
 const ALLOWED_MODIFIERS = new Set(["ctrl", "alt", "shift", "super"]);
 const ALLOWED_KEYS = new Set([
   ...Array.from({ length: 26 }, (_, index) => String.fromCharCode(97 + index)),
@@ -169,6 +196,10 @@ function PressButton({ children, onPress, style, textStyle, label, disabled, var
 function App() {
   const { width } = useWindowDimensions();
   const socketRef = useRef(null);
+  const actionIdRef = useRef(0);
+  const pendingActionsRef = useRef(new Map());
+  const usbAttemptRef = useRef(false);
+  const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const [view, setView] = useState("deck");
   const [config, setConfig] = useState({ profiles: DEFAULT_PROFILES, activeProfile: "auto" });
   const [configReady, setConfigReady] = useState(false);
@@ -182,6 +213,8 @@ function App() {
   const [hostAddress, setHostAddress] = useState("");
   const [pairingPin, setPairingPin] = useState("");
   const [modalMode, setModalMode] = useState(null);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [qrScanned, setQrScanned] = useState(false);
   const [editingPadId, setEditingPadId] = useState(null);
   const [padLabel, setPadLabel] = useState("");
   const [padShortcut, setPadShortcut] = useState("");
@@ -198,7 +231,10 @@ function App() {
     : config.profiles.find((profile) => profile.id === config.activeProfile) || automaticProfile;
   const selectedEditor = config.profiles.find((profile) => profile.id === editorProfile)
     || config.profiles[0];
-  const padWidth = Math.floor((width - 40 - 20) / 3);
+  const landscapeLayout = width > 720;
+  const padColumns = landscapeLayout ? (width > 1100 ? 4 : 3) : (width > 500 ? 4 : 3);
+  const padAreaWidth = landscapeLayout ? width * 0.64 - 60 : width - 40;
+  const padWidth = Math.floor((padAreaWidth - (padColumns - 1) * 10) / padColumns);
 
   useEffect(() => {
     let active = true;
@@ -289,22 +325,18 @@ function App() {
         setConnectionLabel("PIN not accepted");
         setConnectionDetail(message.message);
       }
-    } else if (message.type === "action_result" && message.ok) {
-      showMessage("Shortcut sent.");
+    } else if (message.type === "action_result") {
+      const actionLabel = pendingActionsRef.current.get(message.action_id);
+      pendingActionsRef.current.delete(message.action_id);
+      if (message.ok) {
+        showMessage(`${actionLabel || "Control"} sent.`);
+      } else {
+        showMessage(message.message || `Could not send ${actionLabel || "control"}.`, "error");
+      }
     }
   }
 
-  function connect() {
-    const address = hostAddress.trim().replace(/\/+$/, "");
-    if (!/^https?:\/\//i.test(address)) {
-      showMessage("Computer address must start with http:// or https://.", "error");
-      return;
-    }
-    if (!/^\d{6}$/.test(pairingPin.trim())) {
-      showMessage("Enter the six-digit PIN shown in the companion terminal.", "error");
-      return;
-    }
-
+  function connectToHost(address, pin, transport = "Wi-Fi") {
     let endpoint;
     try {
       const url = new URL(address);
@@ -321,39 +353,146 @@ function App() {
     socketRef.current?.close();
     setConnectionState("connecting");
     setConnectionLabel("Connecting");
-    setConnectionDetail("Waiting for the companion to pair this phone.");
-    showMessage("Connecting to the computer companion.");
+    setConnectionDetail(`Pairing over ${transport}.`);
+    showMessage(`Connecting over ${transport}.`);
     const socket = new WebSocket(endpoint);
+    let connectionFailed = false;
     socketRef.current = socket;
-    socket.onmessage = (event) => handleHostMessage(socket, event);
+    socket.onmessage = (event) => {
+      let message;
+      try {
+        message = JSON.parse(event.data);
+      } catch {
+        handleHostMessage(socket, event);
+        return;
+      }
+      if (message?.type === "pair_required") {
+        socket.send(JSON.stringify({ type: "pair", pin }));
+        return;
+      }
+      handleHostMessage(socket, event);
+    };
     socket.onerror = () => {
+      connectionFailed = true;
       setConnectionState("offline");
       setConnectionLabel("Connection failed");
-      setConnectionDetail("Check the companion address and that both devices use the same Wi-Fi.");
-      showMessage("Could not reach the computer. Check the address and Wi-Fi.", "error");
+      setConnectionDetail(`Check the companion address and ${transport === "Wi-Fi" ? "Wi-Fi" : "the USB cable and USB debugging"}.`);
+      showMessage(`Could not reach the computer over ${transport}.`, "error");
     };
     socket.onclose = () => {
       if (socketRef.current !== socket) return;
       socketRef.current = null;
+      pendingActionsRef.current.clear();
+      if (connectionFailed) return;
       setConnectionState("offline");
       setConnectionLabel("Not connected");
       setConnectionDetail("Connection closed. Reconnect from this screen.");
     };
-    AsyncStorage.setItem(HOST_STORAGE_KEY, address).catch((error) => {
+    if (transport === "Wi-Fi") AsyncStorage.setItem(HOST_STORAGE_KEY, address).catch((error) => {
       console.error("Could not save the companion address.", error);
       showMessage("The address could not be saved, but MacroPad will still try to connect.", "error");
     });
   }
+
+  function connect() {
+    const address = hostAddress.trim().replace(/\/+$/, "");
+    if (!/^https?:\/\//i.test(address)) {
+      showMessage("Computer address must start with http:// or https://.", "error");
+      return;
+    }
+    if (!/^\d{6}$/.test(pairingPin.trim())) {
+      showMessage("Enter the six-digit PIN shown in the companion QR code.", "error");
+      return;
+    }
+    connectToHost(address, pairingPin.trim());
+  }
+
+  async function connectFromQr(data) {
+    setScannerOpen(false);
+    setQrScanned(false);
+    try {
+      const pairing = JSON.parse(data);
+      if (
+        pairing?.type !== "macropad-pair"
+        || typeof pairing.address !== "string"
+        || typeof pairing.pin !== "string"
+        || !/^https?:\/\//i.test(pairing.address)
+        || !/^\d{6}$/.test(pairing.pin)
+      ) {
+        throw new Error("This QR code is not a MacroPad pairing code.");
+      }
+      setHostAddress(pairing.address);
+      setPairingPin(pairing.pin);
+      connectToHost(pairing.address, pairing.pin);
+    } catch (error) {
+      showMessage(error.message || "Could not read the computer pairing QR code.", "error");
+    }
+  }
+
+  async function openQrScanner() {
+    const permission = cameraPermission?.granted
+      ? cameraPermission
+      : await requestCameraPermission();
+    if (!permission?.granted) {
+      showMessage("Allow camera access to scan the computer's pairing QR code.", "error");
+      return;
+    }
+    setQrScanned(false);
+    setScannerOpen(true);
+  }
+
+  useEffect(() => {
+    if (!configReady || Platform.OS !== "android") return undefined;
+    let active = true;
+    async function discoverUsbCompanion() {
+      if (usbAttemptRef.current || socketRef.current?.readyState === 0 || socketRef.current?.readyState === 1) return;
+      usbAttemptRef.current = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1200);
+      try {
+        const response = await fetch("http://127.0.0.1:8765/usb-pairing", {
+          signal: controller.signal,
+        });
+        if (!response.ok) return;
+        const pairing = await response.json();
+        if (!active || typeof pairing.pin !== "string" || !/^\d{6}$/.test(pairing.pin)) return;
+        connectToHost("http://127.0.0.1:8765", pairing.pin, "USB");
+      } catch {
+        // USB discovery is best-effort; Wi-Fi pairing remains available.
+      } finally {
+        clearTimeout(timeout);
+        usbAttemptRef.current = false;
+      }
+    }
+    discoverUsbCompanion();
+    const interval = setInterval(discoverUsbCompanion, 1800);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [configReady]);
 
   function sendAction(action) {
     if (socketRef.current?.readyState !== 1) {
       showMessage("Connect to your computer before sending controls.", "error");
       return;
     }
-    socketRef.current.send(JSON.stringify({ type: "action", action }));
+    const actionId = `${Date.now()}-${++actionIdRef.current}`;
+    const actionLabel = action.kind === "media"
+      ? action.action.replaceAll("_", " ")
+      : action.shortcut;
+    pendingActionsRef.current.set(actionId, actionLabel);
+    try {
+      socketRef.current.send(JSON.stringify({ type: "action", action_id: actionId, action }));
+      showMessage(`Sending ${actionLabel}…`);
+    } catch (error) {
+      pendingActionsRef.current.delete(actionId);
+      showMessage(`Could not send ${actionLabel}: ${error.message}`, "error");
+    }
   }
 
-  function openPadEditor(pad = null) {
+  function openPadEditor(pad = null, profileId = editorProfile) {
+    setEditorProfile(profileId);
     setEditingPadId(pad?.id || null);
     setPadLabel(pad?.label || "");
     setPadShortcut(pad?.shortcut || "");
@@ -494,42 +633,50 @@ function App() {
         {renderProfileChoices(config.activeProfile, (value) => {
           setConfig((current) => ({ ...current, activeProfile: value }));
         })}
-        <View style={styles.sectionHeading}>
-          <Text accessibilityRole="header" style={styles.sectionTitle}>Shortcuts</Text>
-          <Pressable accessibilityRole="button" onPress={() => setView("edit")} hitSlop={8}>
-            <Text style={styles.textButton}>Edit deck</Text>
-          </Pressable>
+        <View style={landscapeLayout ? styles.deckLandscape : undefined}>
+          <View style={landscapeLayout ? styles.deckPrimary : undefined}>
+            <View style={styles.sectionHeading}>
+              <Text accessibilityRole="header" style={styles.sectionTitle}>Shortcuts</Text>
+              <Pressable accessibilityRole="button" onPress={() => setView("edit")} hitSlop={8}>
+                <Text style={styles.textButton}>Edit deck</Text>
+              </Pressable>
+            </View>
+            <View style={styles.padGrid}>
+              {activeProfile.pads.length === 0 ? (
+                <Text style={styles.emptyState}>No shortcuts in this deck yet. Add one from Edit.</Text>
+              ) : activeProfile.pads.map((pad) => (
+                <Button
+                  key={pad.id}
+                  className="h-[96px] flex-col items-start justify-between rounded-xl bg-card px-3 py-3 shadow-none"
+                  variant="secondary"
+                  accessibilityLabel={`${pad.label}, ${pad.shortcut}. Long press to edit.`}
+                  onPress={() => sendAction({ kind: "hotkey", shortcut: pad.shortcut })}
+                  onLongPress={() => openPadEditor(pad, activeProfile.id)}
+                  style={[styles.padButton, { width: padWidth }]}
+                >
+                  <Ionicons name={PAD_ICONS[pad.id] || "flash-outline"} size={20} color={COLORS.accent} />
+                  <Text style={styles.padName} numberOfLines={1}>{pad.label}</Text>
+                  <Text style={styles.padShortcut}>{pad.shortcut}</Text>
+                </Button>
+              ))}
+            </View>
+          </View>
+          <View style={landscapeLayout ? styles.deckAside : undefined}>
+            <View style={[styles.sectionHeading, styles.mediaHeading]}>
+              <Text accessibilityRole="header" style={styles.sectionTitle}>Media</Text>
+              <Text style={styles.sectionNote}>Computer controls</Text>
+            </View>
+            <View style={styles.mediaControls}>
+              <MediaControl label="Previous track" action="previous" icon="play-skip-back" onPress={sendAction} />
+              <MediaControl label="Play or pause" action="play_pause" icon="play" primary onPress={sendAction} />
+              <MediaControl label="Next track" action="next" icon="play-skip-forward" onPress={sendAction} />
+              <View style={styles.mediaDivider} />
+              <MediaControl label="Volume down" action="volume_down" icon="volume-low" onPress={sendAction} />
+              <MediaControl label="Volume up" action="volume_up" icon="volume-high" onPress={sendAction} />
+            </View>
+            <Text accessibilityLiveRegion="polite" style={[styles.notice, noticeTone === "error" && styles.noticeError]}>{notice}</Text>
+          </View>
         </View>
-        <View style={styles.padGrid}>
-          {activeProfile.pads.length === 0 ? (
-            <Text style={styles.emptyState}>No shortcuts in this deck yet. Add one from Edit.</Text>
-          ) : activeProfile.pads.map((pad) => (
-            <Button
-              key={pad.id}
-              className="h-[88px] flex-col items-start justify-between rounded-xl bg-card px-3 py-3 shadow-none"
-              variant="secondary"
-              accessibilityLabel={`${pad.label}, ${pad.shortcut}`}
-              onPress={() => sendAction({ kind: "hotkey", shortcut: pad.shortcut })}
-              style={[styles.padButton, { width: padWidth }]}
-            >
-              <Text style={styles.padName} numberOfLines={2}>{pad.label}</Text>
-              <Text style={styles.padShortcut}>{pad.shortcut}</Text>
-            </Button>
-          ))}
-        </View>
-        <View style={[styles.sectionHeading, styles.mediaHeading]}>
-          <Text accessibilityRole="header" style={styles.sectionTitle}>Media</Text>
-          <Text style={styles.sectionNote}>Computer controls</Text>
-        </View>
-        <View style={styles.mediaControls}>
-          <MediaControl label="Previous track" action="previous" symbol="|◀" onPress={sendAction} />
-          <MediaControl label="Play or pause" action="play_pause" symbol="▶" primary onPress={sendAction} />
-          <MediaControl label="Next track" action="next" symbol="▶|" onPress={sendAction} />
-          <View style={styles.mediaDivider} />
-          <MediaControl label="Volume down" action="volume_down" symbol="−" onPress={sendAction} />
-          <MediaControl label="Volume up" action="volume_up" symbol="+" onPress={sendAction} />
-        </View>
-        <Text accessibilityLiveRegion="polite" style={[styles.notice, noticeTone === "error" && styles.noticeError]}>{notice}</Text>
       </ScrollView>
     );
   }
@@ -598,11 +745,22 @@ function App() {
       <ScrollView contentContainerStyle={styles.screenContent} keyboardShouldPersistTaps="handled">
         <View style={styles.titleRow}>
           <View style={styles.titleCopy}>
-            <Text style={styles.sectionLabel}>LOCAL NETWORK</Text>
+            <Text style={styles.sectionLabel}>PAIR YOUR DEVICES</Text>
             <Text accessibilityRole="header" style={styles.title}>Connect to computer</Text>
-            <Text style={styles.supportCopy}>Your phone and computer need to be on the same Wi-Fi.</Text>
+            <Text style={styles.supportCopy}>USB connects automatically. Scan the companion QR code for Wi-Fi.</Text>
           </View>
         </View>
+        <PressButton
+          style={styles.scanButton}
+          textStyle={styles.scanButtonText}
+          onPress={openQrScanner}
+        >
+          <View style={styles.scanButtonContent}>
+            <Ionicons name="scan-outline" size={20} color={COLORS.primaryInk} />
+            <Text style={styles.scanButtonText}>Scan Wi-Fi QR code</Text>
+          </View>
+        </PressButton>
+        <Text style={styles.methodDivider}>Or enter connection details</Text>
         <Text style={styles.fieldLabel}>Computer address</Text>
         <Input
           accessibilityLabel="Computer address"
@@ -615,7 +773,7 @@ function App() {
           style={styles.input}
           value={hostAddress}
         />
-        <Text style={styles.fieldHint}>Use the address printed when the companion starts.</Text>
+        <Text style={styles.fieldHint}>Use the address printed by the computer companion.</Text>
         <Text style={styles.fieldLabel}>Pairing PIN</Text>
         <Input
           accessibilityLabel="Pairing PIN"
@@ -630,7 +788,7 @@ function App() {
           style={styles.input}
           value={pairingPin}
         />
-        <Text style={styles.fieldHint}>The temporary PIN appears in the companion terminal.</Text>
+        <Text style={styles.fieldHint}>The temporary PIN is shown beside the companion QR code.</Text>
         <PressButton style={styles.connectButton} textStyle={styles.primaryButtonText} onPress={connect}>
           Connect
         </PressButton>
@@ -648,9 +806,9 @@ function App() {
 
   function renderNavigation() {
     const items = [
-      { id: "deck", label: "Deck", icon: "▦" },
-      { id: "edit", label: "Edit", icon: "✎" },
-      { id: "connect", label: "Connect", icon: "⌁" },
+      { id: "deck", label: "Deck", icon: "grid-outline" },
+      { id: "edit", label: "Edit", icon: "create-outline" },
+      { id: "connect", label: "Connect", icon: "qr-code-outline" },
     ];
     return (
       <View style={styles.bottomNav} accessibilityRole="tablist">
@@ -664,7 +822,7 @@ function App() {
               onPress={() => setView(item.id)}
               style={styles.navButton}
             >
-              <Text style={[styles.navIcon, selected && styles.navIconActive]}>{item.icon}</Text>
+              <Ionicons name={item.icon} size={20} color={selected ? COLORS.accent : COLORS.faint} />
               <Text style={[styles.navLabel, selected && styles.navLabelActive]}>{item.label}</Text>
             </Pressable>
           );
@@ -760,33 +918,73 @@ function App() {
     );
   }
 
+  function renderQrScanner() {
+    return (
+      <Modal
+        animationType="fade"
+        onRequestClose={() => setScannerOpen(false)}
+        visible={scannerOpen}
+      >
+        <View style={styles.scannerScreen}>
+          <View style={styles.scannerHeader}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close QR scanner"
+              onPress={() => setScannerOpen(false)}
+              style={styles.scannerClose}
+            >
+              <Ionicons name="close" size={26} color={COLORS.text} />
+            </Pressable>
+            <Text accessibilityRole="header" style={styles.scannerTitle}>Scan computer QR</Text>
+          </View>
+          <CameraView
+            barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
+            onBarcodeScanned={qrScanned ? undefined : ({ data }) => {
+              setQrScanned(true);
+              connectFromQr(data);
+            }}
+            style={styles.camera}
+          />
+          <Text style={styles.scannerHint}>Point your camera at the QR code printed by MacroPad Companion.</Text>
+        </View>
+      </Modal>
+    );
+  }
+
   if (!configReady) {
     return (
-      <SafeAreaView className="dark flex-1" style={styles.safeArea}>
-        <StatusBar barStyle="light-content" backgroundColor={COLORS.ground} />
-        <View style={styles.loading}>
-          <ActivityIndicator color={COLORS.accent} />
-          <Text style={styles.loadingText}>Loading MacroPad</Text>
-        </View>
-      </SafeAreaView>
+      <SafeAreaProvider>
+        <SafeAreaView className="dark flex-1" style={styles.safeArea}>
+          <NavigationBar hidden />
+          <StatusBar hidden barStyle="light-content" backgroundColor={COLORS.ground} />
+          <View style={styles.loading}>
+            <ActivityIndicator color={COLORS.accent} />
+            <Text style={styles.loadingText}>Loading MacroPad</Text>
+          </View>
+        </SafeAreaView>
+      </SafeAreaProvider>
     );
   }
 
   return (
-    <SafeAreaView className="dark flex-1" style={styles.safeArea}>
-      <StatusBar barStyle="light-content" backgroundColor={COLORS.ground} />
-      {renderHeader()}
-      <View style={styles.body}>
-        {view === "deck" ? renderDeck() : view === "edit" ? renderEditor() : renderConnection()}
-      </View>
-      {renderNavigation()}
-      {renderModal()}
-      <PortalHost />
-    </SafeAreaView>
+    <SafeAreaProvider>
+      <SafeAreaView className="dark flex-1" style={styles.safeArea}>
+        <NavigationBar hidden />
+        <StatusBar hidden barStyle="light-content" backgroundColor={COLORS.ground} />
+        {renderHeader()}
+        <View style={styles.body}>
+          {view === "deck" ? renderDeck() : view === "edit" ? renderEditor() : renderConnection()}
+        </View>
+        {renderNavigation()}
+        {renderModal()}
+        {renderQrScanner()}
+        <PortalHost />
+      </SafeAreaView>
+    </SafeAreaProvider>
   );
 }
 
-function MediaControl({ label, action, symbol, primary, onPress }) {
+function MediaControl({ label, action, icon, primary, onPress }) {
   return (
     <Button
       size="icon"
@@ -800,7 +998,11 @@ function MediaControl({ label, action, symbol, primary, onPress }) {
         pressed && (primary ? styles.mediaPrimaryPressed : styles.mediaPressed),
       ]}
     >
-      <Text style={[styles.mediaSymbol, primary && styles.mediaSymbolPrimary]}>{symbol}</Text>
+      <Ionicons
+        name={icon}
+        size={primary ? 23 : 20}
+        color={primary ? COLORS.primaryInk : COLORS.muted}
+      />
     </Button>
   );
 }
@@ -812,6 +1014,17 @@ const styles = StyleSheet.create({
   },
   body: {
     flex: 1,
+  },
+  deckLandscape: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 20,
+  },
+  deckPrimary: {
+    flex: 1,
+  },
+  deckAside: {
+    width: 260,
   },
   topbar: {
     minHeight: 58,
@@ -980,10 +1193,12 @@ const styles = StyleSheet.create({
   },
   mediaControls: {
     minHeight: 66,
-    paddingHorizontal: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
     borderRadius: 12,
     backgroundColor: COLORS.surface,
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
   },
@@ -1016,6 +1231,7 @@ const styles = StyleSheet.create({
     width: StyleSheet.hairlineWidth,
     height: 28,
     backgroundColor: COLORS.border,
+    marginHorizontal: 4,
   },
   notice: {
     minHeight: 21,
@@ -1153,6 +1369,28 @@ const styles = StyleSheet.create({
     borderRadius: 24,
     backgroundColor: COLORS.primary,
   },
+  scanButton: {
+    minHeight: 52,
+    marginTop: 4,
+    borderRadius: 10,
+    backgroundColor: COLORS.primary,
+  },
+  scanButtonContent: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 10,
+  },
+  scanButtonText: {
+    color: COLORS.primaryInk,
+    fontSize: 14,
+    fontWeight: "650",
+  },
+  methodDivider: {
+    marginTop: 22,
+    color: COLORS.muted,
+    fontSize: 13,
+  },
   connectionInfo: {
     marginTop: 24,
     paddingTop: 18,
@@ -1223,6 +1461,50 @@ const styles = StyleSheet.create({
   loadingText: {
     color: COLORS.muted,
     fontSize: 13,
+  },
+  scannerScreen: {
+    flex: 1,
+    padding: 20,
+    backgroundColor: COLORS.ground,
+    justifyContent: "center",
+  },
+  scannerHeader: {
+    minHeight: 52,
+    marginBottom: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  scannerClose: {
+    position: "absolute",
+    left: 0,
+    zIndex: 1,
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  scannerTitle: {
+    color: COLORS.text,
+    fontSize: 18,
+    fontWeight: "600",
+  },
+  camera: {
+    width: "100%",
+    maxWidth: 620,
+    height: 300,
+    alignSelf: "center",
+    overflow: "hidden",
+    borderRadius: 14,
+  },
+  scannerHint: {
+    maxWidth: 420,
+    marginTop: 18,
+    alignSelf: "center",
+    color: COLORS.muted,
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: "center",
   },
 });
 

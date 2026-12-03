@@ -1,5 +1,9 @@
+import io
+import asyncio
 import unittest
-from unittest.mock import patch
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -7,6 +11,22 @@ import companion
 
 
 class ShortcutValidationTests(unittest.TestCase):
+    def test_pairing_qr_renders_with_tty_output(self):
+        class TtyOutput(io.StringIO):
+            def isatty(self):
+                return True
+
+        output = TtyOutput()
+        with redirect_stdout(output):
+            companion.print_pairing_qr("http://192.168.1.20:8765")
+        self.assertIn("\x1b[", output.getvalue())
+
+    def test_pairing_qr_renders_with_redirected_output(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            companion.print_pairing_qr("http://192.168.1.20:8765")
+        self.assertTrue(output.getvalue().strip())
+
     def test_parses_modifier_and_key(self):
         self.assertEqual(
             companion.shortcut_keys("Ctrl+Shift+P"),
@@ -35,19 +55,158 @@ class ShortcutValidationTests(unittest.TestCase):
             {"play_pause", "previous", "next", "volume_up", "volume_down", "mute"},
         )
 
+    def test_play_pause_dispatches_the_linux_media_key(self):
+        process = SimpleNamespace(
+            returncode=0,
+            communicate=AsyncMock(return_value=(b"", b"")),
+        )
+        async def create_process(*args, **kwargs):
+            return process
+
+        async def run_action():
+            with patch.object(companion, "wayland_session", return_value=False):
+                with patch.object(companion.shutil, "which", return_value="/usr/bin/xdotool"):
+                    with patch.object(companion.asyncio, "create_subprocess_exec", side_effect=create_process) as run:
+                        result = await companion.dispatch_action(
+                            {"kind": "media", "action": "play_pause"}
+                        )
+            run.assert_awaited_once_with(
+                "/usr/bin/xdotool",
+                "key",
+                "--clearmodifiers",
+                "XF86AudioPlay",
+                stdout=companion.asyncio.subprocess.DEVNULL,
+                stderr=companion.asyncio.subprocess.PIPE,
+            )
+            return result
+
+        self.assertEqual(asyncio.run(run_action()), "XF86AudioPlay")
+
+    def test_wayland_shortcut_uses_modifier_and_key_press_release_codes(self):
+        self.assertEqual(
+            companion.wayland_key_sequence(companion.shortcut_keys("Ctrl+Shift+P")),
+            ["29:1", "42:1", "25:1", "25:0", "42:0", "29:0"],
+        )
+
+    def test_wayland_play_pause_dispatches_ydotool_media_key(self):
+        process = SimpleNamespace(
+            returncode=0,
+            communicate=AsyncMock(return_value=(b"", b"")),
+        )
+
+        async def create_process(*args, **kwargs):
+            return process
+
+        async def run_action():
+            with patch.object(companion, "wayland_session", return_value=True):
+                with patch.object(companion.shutil, "which", return_value="/usr/bin/ydotool"):
+                    with patch.object(companion.asyncio, "create_subprocess_exec", side_effect=create_process) as run:
+                        result = await companion.dispatch_action(
+                            {"kind": "media", "action": "play_pause"}
+                        )
+            run.assert_awaited_once_with(
+                "/usr/bin/ydotool",
+                "key",
+                "--key-delay",
+                "0",
+                "164:1",
+                "164:0",
+                stdout=companion.asyncio.subprocess.DEVNULL,
+                stderr=companion.asyncio.subprocess.PIPE,
+            )
+            return result
+
+        self.assertEqual(asyncio.run(run_action()), "XF86AudioPlay")
+
+    def test_wayland_reports_missing_ydotool(self):
+        async def run_action():
+            with patch.object(companion, "wayland_session", return_value=True):
+                with patch.object(companion.shutil, "which", return_value=None):
+                    with self.assertRaisesRegex(RuntimeError, "ydotool is required"):
+                        await companion.dispatch_action(
+                            {"kind": "media", "action": "play_pause"}
+                        )
+
+        asyncio.run(run_action())
+
+    def test_wayland_reports_missing_ydotoold(self):
+        async def run_action():
+            with patch.object(companion, "wayland_session", return_value=True):
+                with patch.object(companion.shutil, "which", return_value="/usr/bin/ydotool"):
+                    with patch.object(companion.os.path, "exists", return_value=False):
+                        with self.assertRaisesRegex(RuntimeError, "ydotoold is not running"):
+                            await companion.dispatch_action(
+                                {"kind": "media", "action": "play_pause"}
+                            )
+
+        asyncio.run(run_action())
+
+
+class AdbWatcherTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connected_device_gets_reverse_port_configured(self):
+        reverse_ready = asyncio.Event()
+        process = SimpleNamespace(
+            returncode=0,
+            communicate=AsyncMock(
+                return_value=(b"List of devices attached\nserial-1 device usb:1-1\n", b"")
+            ),
+        )
+
+        async def create_process(*args, **kwargs):
+            if "reverse" in args:
+                reverse_ready.set()
+            return process
+
+        with patch.object(companion.shutil, "which", return_value="/usr/bin/adb"):
+            with patch.object(
+                companion.asyncio,
+                "create_subprocess_exec",
+                side_effect=create_process,
+            ) as run:
+                watcher = asyncio.create_task(companion.adb_device_watcher(None))
+                await asyncio.wait_for(reverse_ready.wait(), timeout=1)
+                watcher.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await watcher
+        run.assert_any_await(
+            "/usr/bin/adb",
+            "-s",
+            "serial-1",
+            "reverse",
+            f"tcp:{companion.PORT}",
+            f"tcp:{companion.PORT}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
 
 class CompanionHttpTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.adb_start_patch = patch.object(companion, "start_adb_watcher", new=AsyncMock())
+        self.adb_start_patch.start()
         self.client = TestClient(TestServer(companion.create_app()))
         await self.client.start_server()
+        self.adb_start_patch.stop()
 
     async def asyncTearDown(self):
         await self.client.close()
+        self.adb_start_patch.stop()
 
     async def test_health_endpoint_reports_ready(self):
         response = await self.client.get("/health")
         self.assertEqual(response.status, 200)
         self.assertEqual(await response.json(), {"status": "ok"})
+
+    async def test_usb_pairing_endpoint_returns_pin_to_local_client(self):
+        response = await self.client.get("/usb-pairing")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.json(), {"pin": companion.PAIRING_PIN})
+
+    async def test_usb_pairing_endpoint_rejects_non_loopback_clients(self):
+        with self.assertRaises(companion.web.HTTPForbidden):
+            await companion.usb_pairing_handler(
+                SimpleNamespace(remote="192.0.2.10")
+            )
 
     async def test_requires_pairing_and_accepts_a_valid_pin(self):
         with patch.object(companion, "active_window_title", return_value="Test window"):
@@ -60,6 +219,61 @@ class CompanionHttpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(paired["type"], "paired")
             self.assertEqual(paired["title"], "Test window")
             await ws.close()
+
+    async def test_action_success_acknowledges_the_matching_action_id(self):
+        with patch.object(companion, "active_window_title", return_value="Test window"):
+            with patch.object(
+                companion,
+                "dispatch_action",
+                new=AsyncMock(return_value="XF86AudioPlay"),
+            ):
+                ws = await self.client.ws_connect("/ws")
+                await ws.receive_json()
+                await ws.send_json({"type": "pair", "pin": companion.PAIRING_PIN})
+                await ws.receive_json()
+                await ws.send_json(
+                    {
+                        "type": "action",
+                        "action_id": "tap-42",
+                        "action": {"kind": "media", "action": "play_pause"},
+                    }
+                )
+                response = await ws.receive_json()
+                self.assertEqual(
+                    response,
+                    {
+                        "type": "action_result",
+                        "ok": True,
+                        "action_id": "tap-42",
+                        "key": "XF86AudioPlay",
+                    },
+                )
+                await ws.close()
+
+    async def test_action_error_is_reported_as_a_failed_action(self):
+        with patch.object(companion, "active_window_title", return_value="Test window"):
+            with patch.object(
+                companion,
+                "dispatch_action",
+                new=AsyncMock(side_effect=RuntimeError("xdotool unavailable")),
+            ):
+                ws = await self.client.ws_connect("/ws")
+                await ws.receive_json()
+                await ws.send_json({"type": "pair", "pin": companion.PAIRING_PIN})
+                await ws.receive_json()
+                await ws.send_json(
+                    {
+                        "type": "action",
+                        "action_id": "tap-43",
+                        "action": {"kind": "media", "action": "play_pause"},
+                    }
+                )
+                response = await ws.receive_json()
+                self.assertEqual(response["type"], "action_result")
+                self.assertFalse(response["ok"])
+                self.assertEqual(response["action_id"], "tap-43")
+                self.assertEqual(response["message"], "xdotool unavailable")
+                await ws.close()
 
     async def test_rejects_non_allow_listed_action(self):
         with patch.object(companion, "active_window_title", return_value="Test window"):
@@ -74,7 +288,9 @@ class CompanionHttpTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
             response = await ws.receive_json()
-            self.assertEqual(response["type"], "error")
+            self.assertEqual(response["type"], "action_result")
+            self.assertFalse(response["ok"])
+            self.assertIn("supported", response["message"])
             await ws.close()
 
 
